@@ -1,0 +1,8 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+watchdog>=6
+pandas>=2.2
+numpy>=2.0
+beautifulsoup4>=4.12
+lxml>=5
+openpyxl>=3.1

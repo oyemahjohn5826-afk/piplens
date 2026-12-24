@@ -1,0 +1,25 @@
+# local dependencies and build output
+/node_modules/
+/dist/
+/.tmp/
+
+# Python caches
+__pycache__/
+*.pyc
+
+# logs and local backups
+*.log
+/backups/
+
+# local-only data, raw reports and generated exports (NOT public/static)
+/data/
+/exports/
+/mt5_reports/
+/screenshots/
+
+# secrets and editor/OS noise
+.env*
+*.sqlite
+.DS_Store
+/.vscode/
+/.idea/

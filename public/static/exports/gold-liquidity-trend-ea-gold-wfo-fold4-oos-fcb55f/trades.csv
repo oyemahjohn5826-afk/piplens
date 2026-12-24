@@ -1,0 +1,2 @@
+﻿seq,ticket,open_deal,close_deal,open_time,close_time,symbol,type,side,volume,open_price,close_price,stop_loss,take_profit,pips,points,duration_minutes,commission,swap,profit,net_profit,balance_after,model,exit_reason,comment
+1,2,2,3,2026-01-20 03:00:00,2026-01-29 15:27:40,XAUUSD,BUY,buy,0.01,4669.34,5140.2,4600.06,,470.86,4708.6,13707.67,0.0,-4.95,470.86,465.91,10465.91,,Close,

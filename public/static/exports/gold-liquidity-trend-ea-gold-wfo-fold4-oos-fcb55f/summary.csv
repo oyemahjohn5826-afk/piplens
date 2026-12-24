@@ -1,0 +1,51 @@
+﻿metric,value,unit
+Total net profit,465.91,$
+Final balance,10465.91,$
+Initial deposit,10000.0,$
+Total return,4.66,%
+Profit factor,,
+Expected payoff per trade,465.91,$
+Total trades,1,
+Winning trades,1,
+Losing trades,0,
+Win rate,100.0,%
+Gross profit,465.91,$
+Gross loss,0.0,$
+Average win,465.91,$
+Average loss,0.0,$
+Average win / average loss,,
+Largest win,465.91,$
+Largest loss,465.91,$
+Avg pips,470.86,
+Avg winning pips,470.86,
+Avg losing pips,0.0,
+Total commissions,0.0,$
+Total swaps,-4.95,$
+Average lots,0.01,
+Max consecutive wins,1,
+Max consecutive losses,0,
+Max winning streak USD,465.91,$
+Max losing streak USD,0.0,$
+Max balance drawdown amount,0.0,$
+Max balance drawdown %,0.0,%
+Deepest relative balance drawdown %,-0.0,%
+Max equity drawdown amount,457.48,$
+Max equity drawdown %,4.19,%
+Average drawdown amount,0.0,$
+Average drawdown %,0.0,%
+Longest drawdown days,0.0,
+Longest drawdown trades,0,
+Recovery factor,1.02,
+Sharpe ratio,0.12,
+Sortino ratio,,
+Calmar ratio,18.79,
+Annualised return (CAGR),78.72,%
+Std dev of trade returns %,0.0,%
+Z-score,,
+AHPR %,4.659,%
+GHPR %,4.659,%
+Trades / day,0.035,
+Trades / week,0.24,
+Trades / month,1.06,
+Average trade duration minutes,13707.67,
+Active calendar days,28,
