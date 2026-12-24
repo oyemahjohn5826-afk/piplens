@@ -580,6 +580,35 @@ def reconstruct_trades(deals: pd.DataFrame, orders: pd.DataFrame|None = None) ->
     return trades, {"method": method, "input_deals": int(len(dd)), "closed_trades": len(trades), "pip_size": pip_size, "point": point}
 
 
+def _entry_strategy_tag(comment: Any) -> str | None:
+    """Return the EA strategy tag carried by an entry deal/order comment.
+
+    HYDRA uses ``SONIC S1`` / ``GR-SWB|CODE`` style comments on the opening
+    order.  MT5 replaces the exit deal comment with broker text such as
+    ``sl 1979.90``, so the exit comment cannot be used for strategy grouping.
+    Keep the human-readable strategy name and drop the per-order code suffix.
+    """
+    text = str(comment or "").strip()
+    if not text:
+        return None
+    head = text.split("|", 1)[0].strip()
+    if re.fullmatch(r"SONIC [BS][1-5]", head) or re.fullmatch(r"GR-[A-Z0-9]+", head):
+        return head
+    return None
+
+
+def _apply_entry_strategy_tag(t: dict[str, Any], entry_comment: Any) -> None:
+    """Expose the entry strategy tag in trade rows without losing exit detail."""
+    tag = _entry_strategy_tag(entry_comment)
+    if not tag:
+        return
+    t["entry_comment"] = str(entry_comment or "").strip()
+    t["exit_comment"] = t.get("comment")
+    t["strategy"] = tag
+    t["model"] = tag
+    t["comment"] = tag
+
+
 def _trade_dict(open_time, close_time, symbol, side, volume, open_price, close_price, ticket, sl, tp, commission, swap, profit, net_profit, balance_after, comment, close_deal, open_deal, orders_by_ticket) -> dict[str, Any]:
     t = {
         "ticket": ticket, "open_deal": open_deal, "close_deal": close_deal,
@@ -612,6 +641,7 @@ def _append_trade_single(trades, inn, out, orders_by_ticket):
                     float(out.balance) if pd.notna(out.balance) else None, out.comment, str(int(out.deal)), str(int(inn.deal)), orders_by_ticket)
     # Model comes from the entry deal comment; the exit comment is often "TN close".
     m = re.search(r"TN\s+(\w+)", str(inn.comment or "")); t["model"] = m.group(1) if m else None
+    _apply_entry_strategy_tag(t, inn.comment)
     trades.append(t)
 
 
@@ -631,6 +661,7 @@ def _append_trade_from_groups(trades, ins, outs, orders_by_ticket, pid):
                     comm, swap, profit, profit + comm + swap, float(outs.balance.iloc[-1]) if pd.notna(outs.balance.iloc[-1]) else None,
                     outs.comment.iloc[-1], str(int(outs.deal.iloc[-1])), ",".join(str(int(x)) for x in ins.deal), orders_by_ticket)
     m = re.search(r"TN\s+(\w+)", str(ins.comment.iloc[0] or "")); t["model"] = m.group(1) if m else None
+    _apply_entry_strategy_tag(t, ins.comment.iloc[0])
     trades.append(t)
 
 
