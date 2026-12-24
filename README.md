@@ -13,10 +13,10 @@ independent implementation and is not affiliated with or endorsed by FX Blue.
 
 ### GitHub Pages static edition
 
-A hosted, **public and read-only** edition is planned at
-<https://oyemahjohn5826-afk.github.io/piplens/> (deployment is owned by the repo owner and
-is not live until Pages is enabled). It needs no FastAPI server, SQLite or Node at runtime:
-the SPA reads a committed snapshot under `public/static/`.
+A hosted, **public and read-only** edition is live at
+<https://oyemahjohn5826-afk.github.io/piplens/>. It needs no FastAPI server, SQLite or Node
+at runtime: the SPA reads a committed snapshot under `public/static/`. The repository is
+public because GitHub Pages on this account requires a public repository.
 
 - **Works on the hosted snapshot:** all stored runs (19 in this snapshot), **Overview ·
   Analysis · Stats · Risk**, the **default** seven-gate Vetting report for each run,
