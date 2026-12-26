@@ -908,3 +908,137 @@ proof manifest (`parameter_grid`) and bar benchmark (`random`).
 - All four attached on HYDRA still yields **REJECT** (noise/altered-history fails). The closing
   "No live approval" caveat and forward-test requirement remain because forward validation is
   not attached this round.
+
+---
+
+## Forward-validation plan/result UI (2026-12-26, v0.3.0 forward UI)
+
+Scope: forward-validation evidence in Vetting. Changed `src/proofModel.ts`,
+`src/components/Vetting.tsx`, `README.md`, `VERIFICATION.md`; added
+`src/components/ForwardEvidence.tsx`, `tests/forward_proof_model.test.mjs`,
+`tests/qa_forward_proof_ui.py`. Pre-change copies of the four existing files are in
+`backups/v0.3.0-pre-forward-ui/`. No proof module, `server.py`, `public/static/` or git state was
+changed here; no dependency was added. `dist/` was built static for QA, then rebuilt normally for
+hand-off (final `dist` is the local-edition build).
+
+### Unit and type checks (fresh runs)
+
+- `npm run types` -> exit 0; log `types_forward_ui.log`.
+- `node --test tests/forward_proof_model.test.mjs` -> **13 tests, 13 pass, 0 fail**; log
+  `unit_forward_ui.log`. This file was first run before implementation and failed with missing
+  exports (TDD red), then passed after implementation (green).
+- `node --test tests/proof_model.test.mjs tests/bar_proof_model.test.mjs
+  tests/altered_late_proof_model.test.mjs tests/forward_proof_model.test.mjs` -> **54 tests, 54 pass,
+  0 fail**; log `unit_all_proof_ui.log`.
+
+Forward model coverage in `tests/forward_proof_model.test.mjs`:
+- parses the real registered HYDRA plan and checks candidate/baseline/thresholds/registered_at/
+  forward_start/provenance/limits; its plan_id is
+  `1fe6942487810d475ad8f0ffac1c0271952f48ff042efd4b592d1ce10800e7a9`;
+- recomputes the Python-compatible canonical JSON SHA-256 (sorted keys, compact separators,
+  `ensure_ascii=False`, Python float repr for integral floats / exponent thresholds) with Web Crypto
+  and matches the real plan_id; a Node crypto SHA-256 of the canonical text also matches;
+- rejects tampered thresholds (min_days / min_trades / min_profit_factor), forward_start,
+  registered_at, candidate fields and plan_id; rejects schema/status/types/date/UTC-offset/
+  non-finite (including `1e999` overflow)/duplicate-shape/unknown-field/oversize inputs; a plan with
+  any other status is invalid even if its plan_id is recomputed consistently;
+- accepts pending (provisional stats, stats null), passed and failed results and derives the
+  matching PENDING/PASSED/FAILED status; rejects a different plan_id; rejects forged pass/fail/
+  pending statuses, wrong reason counts and reason arrays, mismatched thresholds/forward_start/
+  candidate/label/provenance/limits, wrong criteria actuals or met flags, wrong elapsed_days/as_of,
+  inconsistent stats (wins/losses/trades, net=gross profit+gross loss, PF, win rate), accounting
+  counts, `null` PF treated as not met, wrong stats/provisional slots and non-finite stats;
+- the real five keyed caveats are byte-identical with no forward input; forward evidence appends a
+  sixth `forward-validation-caveat` bullet (title `Forward validation <STATUS>:`, text starts
+  `plan <short id> registered 2026-12-26;`, ends with the required submitted-data / no-guarantee
+  sentence) while `no-live-approval` and `retrospective-holdout` remain;
+- per-run storage round-trip of `{plan, result?}` under `piplens.forwardproof.<runId>`, same-plan
+  re-attach keeps the result, a different valid plan drops it, a mismatched result is rejected and
+  writes nothing, failed attach leaves the prior stored evidence byte-identical, remove-result keeps
+  the plan, remove-plan clears the key; corrupt/tampered stored evidence and quota/unavailable
+  storage are reported (never trusted), and storage is isolated per run.
+
+### Static browser QA (Playwright + installed Chrome, dist served at `/piplens/` only)
+
+- `python tests/qa_forward_proof_ui.py` -> **exit 0, 18 PASS**; log `qa_forward_proof_ui.log`;
+  screenshots `screenshots/forward_proof_ui.png` (element, passed state),
+  `forward_proof_ui_viewport.png`, `forward_proof_ui_pending.png`, `forward_proof_ui_mobile.png`.
+  It verified: pre-attach panel/controls/no storage/five original caveats; attaching the real
+  `forward_plan.json` shows **PENDING** with candidate run/strategy/XAUUSD/M30, short + full
+  plan_id, forward_start 2026-12-26, registered_at, frozen 30 days / 30 trades / PF >= 1.20,
+  baseline 4,541 / +$2,518,885.04 / 4.01x, provenance "not supplied" + source hashes, limits, no
+  absolute paths, header chip `Forward validation PENDING`, keyed forward caveat appended while
+  the original five caveats stay; all seven gate cards' outerHTML, verdict counts, headline and
+  charts unchanged; storage `{plan}` only. Reload re-verifies the plan from localStorage; run switch
+  away/back isolates keys and restores PENDING; removing the plan clears the key and returns the
+  original five caveats exactly. Synthetic pending result stays **PENDING** with provisional stats
+  labelled NOT validation evidence, evaluated_at/as_of/elapsed 10 days/source hash/accounting,
+  five criteria rows and both pending reasons; synthetic failed result shows **FAILED** with failure
+  reasons and unmet net/PF criteria; synthetic passed result shows **PASSED** with evaluated stats
+  (35 trades, +$275.00, PF 3.75, 71.43% win rate, gross +$375 / −$100, max DD $100.00 (26.67%)),
+  all five criteria Met and no reasons; caveat/chip follow PENDING/FAILED/PASSED. Remove result ->
+  PENDING with plan kept; reload with a passed result persists PASSED; a different valid plan
+  (recomputed plan_id, min_days 20) replaces the plan, drops the old result and returns PENDING;
+  attaching the original-plan passed result to that alt plan is rejected (`plan_id does not match
+  the attached forward plan`) with evidence/storage unchanged; tampered threshold plan, tampered
+  forward_start plan and malformed plan JSON are rejected inline (`integrity` / `not valid JSON`)
+  leaving the attached plan untouched; a forged passed result inconsistent with its failed
+  criteria, malformed result JSON and a tampered plan while PASSED is attached are rejected with
+  prior PASSED evidence, storage and gates unchanged; re-attaching the real plan clears the alert
+  and keeps PASSED. Mobile 390x844 had no horizontal overflow (scrollWidth 390, innerWidth 390);
+  criteria table sits in an `overflow-x:auto` wrapper. All 22 requests were GET to
+  `127.0.0.1:<port>/piplens/`, zero `/api/`, no external hosts; zero console/page errors.
+- `python tests/qa_full_proof_ui.py` -> **exit 0, 17 PASS**; log `qa_full_proof_ui.log` (existing
+  four-evidence + gate/caveat composition flows still pass with the new forward panel present).
+- `python tests/qa_proof_ui.py` -> **exit 0, 15 PASS**; log `qa_proof_ui.log`.
+- `python tests/qa_bar_proof_ui.py` -> **exit 0, 13 PASS**; log `qa_bar_proof_ui.log`.
+
+**Synthetic QA data (test temp only, not committed evidence):** `.tmp/forward_qa_<suffix>/` holds
+RunPayload JSONs and the result JSONs produced by
+`python -X utf8 -m proof.forward_validation evaluate --plan proof/results/forward-validation/hydra/forward_plan.json ...`:
+pending as_of 2027-01-05 (5 trades, +$20.00, PF 3.00, 2 pending reasons), failed as_of 2027-01-26
+(35 trades, −$90.00, PF 0.625, 2 failure reasons) and passed as_of 2027-01-26 (35 trades, +$275.00,
+PF 3.75, all criteria met). All three carry the real plan's `plan_id`, candidate and thresholds.
+They were generated only to exercise UI states, live under gitignored `.tmp/`, and are **NOT
+evidence that HYDRA (or any strategy) passed forward validation**. The real registered plan remains
+`status: pending`; no real evaluation result is attached or claimed by this work.
+
+### Builds
+
+- Static QA build: `VITE_STATIC=1 VITE_BASE=./ npm run build:pages` with `TEMP`/`TMP` set to `.tmp`
+  -> exit 0; `dist/index.html` referenced `./assets/index-BNafHwBo.js` and
+  `./assets/index-cQvUnCus.css` (relative base); log `build_static_forward_ui.log`. All four QA runs
+  above used this static dist.
+- Final normal build: `npm run build` with `TEMP`/`TMP` set to `.tmp` -> exit 0; log
+  `build_final_forward_ui.log`; `dist/index.html` now references `/assets/index-BizKTZCs.js` and
+  `/assets/index-cQvUnCus.css` — normal local-edition build restored for hand-off. No commit, push
+  or deploy was performed by this task.
+
+### Limits / honest notes
+
+- Browser validation proves only that the attached files are internally consistent and that the
+  plan's `plan_id` matches its canonical content. It cannot verify that the registered EA/config
+  actually ran, that the statement came from a broker account, or detect a consistently forged
+  result. `plan_id` is an edit-detection hash, not an external timestamp/notarisation.
+- Forward validation is separate evidence, never an eighth automatic gate. In every QA state the
+  seven gate cards' outerHTML, pass/fail/insufficient counts, verdict word, headline and charts
+  stayed identical. HYDRA's report stayed **REJECT** with 4 pass / 1 fail / 2 need data / 7 gates
+  both with the real plan attached and with the synthetic result states; no gate, count or verdict
+  was changed by forward evidence.
+- The forward bullet is appended (not substituted) only while forward evidence is attached; the
+  original five bullets, including "No live approval." and the retrospective-holdout bullet, stay
+  unchanged and return to exactly five when forward evidence is removed.
+- Evidence lives in this origin's localStorage per run, key `piplens.forwardproof.<runId>`, stored
+  as one JSON object `{plan, result?}`. Caps: 500,000 chars per attached input, 1,000,000 chars
+  stored object. Quota/unavailable errors are inline and attach nothing; stored evidence is
+  re-validated (including the canonical plan_id) on reload, so tampered storage is reported and not
+  shown. Browser validation does not bind `candidate.run_id` to the currently selected run (the
+  candidate is displayed; the storage key is per run).
+- Canonical plan_id hashing mirrors Python `json.dumps` for the plan's known numeric float fields
+  (`thresholds.min_profit_factor`, `candidate.baseline.net_profit`,
+  `candidate.baseline.profit_factor`) including Python float repr; integers beyond JS safe-integer
+  range would not be represented exactly (outside realistic plan values).
+- No local API-mode browser QA was rerun (server/proof code untouched); static Chromium QA is the
+  evidence. No new dependencies. No git operations.
+
+Vision handoff — forward UI

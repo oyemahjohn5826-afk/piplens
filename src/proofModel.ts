@@ -1989,6 +1989,749 @@ export function removeStoredLateFillProof(runId: string, storage?: ProofStorage)
 }
 
 // ---------------------------------------------------------------------------
+// Forward-validation plan / result evidence (proof/forward_validation.py).
+// Untrusted JSON: strict shapes, Python-compatible canonical plan_id (SHA-256),
+// result/plan consistency and per-run localStorage. Forward validation is
+// separate evidence and never replaces one of the seven backtest gates.
+// ---------------------------------------------------------------------------
+export const FORWARD_PLAN_SCHEMA = 'piplens.forward_validation.plan/1'
+export const FORWARD_RESULT_SCHEMA = 'piplens.forward_validation.result/1'
+export const MAX_FORWARD_PLAN_CHARS = 500_000
+export const MAX_FORWARD_RESULT_CHARS = 500_000
+export const MAX_FORWARD_STORAGE_CHARS = 1_000_000
+
+const FORWARD_HEX64 = /^[0-9a-f]{64}$/
+const FORWARD_DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/
+const FORWARD_TIMESTAMP = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
+
+export type ForwardThresholds = { min_days: number; min_trades: number; min_profit_factor: number }
+export type ForwardBaseline = { trades: number; net_profit: number; profit_factor: number | null }
+export type ForwardPlanCandidate = {
+  run_id: string
+  strategy: string | null
+  symbol: string | null
+  timeframe: string | null
+  source_format: string
+  source_sha256: string
+  declared_source_sha256: string | null
+  baseline: ForwardBaseline
+}
+export type ForwardPlanProvenance = {
+  manifest_sha256: string | null
+  ea_sha256: string | null
+  config_sha256: string | null
+  ea_sha256_source: string | null
+  config_sha256_source: string | null
+}
+export type ForwardPlan = {
+  plan_id: string
+  schema: string
+  status: 'pending'
+  label: string | null
+  registered_at: string
+  window: { forward_start: string }
+  thresholds: ForwardThresholds
+  candidate: ForwardPlanCandidate
+  provenance: ForwardPlanProvenance
+  provenance_limits: string[]
+}
+export type ForwardStats = {
+  trades: number
+  net_profit: number
+  gross_profit: number
+  gross_loss: number
+  profit_factor: number | null
+  wins: number
+  losses: number
+  zero_pnl_trades: number
+  win_rate_pct: number
+  max_drawdown: number
+  max_drawdown_pct: number | null
+}
+export type ForwardCriteria = {
+  min_days: { required: number; actual: number; met: boolean }
+  min_trades: { required: number; actual: number; met: boolean }
+  data_coverage: {
+    required_through: string
+    declared_to_date: string | null
+    last_trade_close_date: string | null
+    data_through: string | null
+    met: boolean
+  }
+  net_profit_positive: { requirement: string; actual: number; met: boolean }
+  profit_factor_at_least: { required: number; actual: number | null; met: boolean }
+}
+export type ForwardResultProvenance = {
+  source_sha256: string
+  source_format: string
+  declared_source_sha256: string | null
+  manifest_sha256: string | null
+  ea_sha256: string | null
+  config_sha256: string | null
+}
+export type ForwardAccounting = {
+  input_trades: number
+  included_trades: number
+  pre_window_leakage: number
+  pre_window_leakage_by_close_time: number
+  pre_window_leakage_by_open_time: number
+  post_window_excluded: number
+}
+export type ForwardResultStatusName = 'pending' | 'passed' | 'failed'
+export type ForwardResult = {
+  schema: string
+  status: ForwardResultStatusName
+  plan_id: string
+  label: string | null
+  evaluated_at: string
+  forward_start: string
+  as_of: string
+  elapsed_days: number
+  thresholds: ForwardThresholds
+  criteria: ForwardCriteria
+  stats: ForwardStats | null
+  provisional_stats: ForwardStats | null
+  pending_reasons: string[]
+  failure_reasons: string[]
+  accounting: ForwardAccounting
+  candidate: ForwardPlanCandidate
+  provenance: ForwardResultProvenance
+  provenance_limits: string[]
+}
+export type ForwardEvidence = { plan: ForwardPlan; result: ForwardResult | null }
+export type ForwardStatusName = 'PENDING' | 'PASSED' | 'FAILED'
+
+function forwardRecord(value: unknown, what: string): Record<string, unknown> {
+  if (!isRecord(value)) throw new Error(`${what} must be a JSON object.`)
+  return value
+}
+function forwardKeys(obj: Record<string, unknown>, what: string, keys: string[]): void {
+  for (const key of Object.keys(obj)) {
+    if (!keys.includes(key)) throw new Error(`${what} has unexpected field "${clip(key, 80)}".`)
+  }
+  for (const key of keys) {
+    if (!(key in obj)) throw new Error(`${what} is missing "${key}".`)
+  }
+}
+function forwardText(value: unknown, what: string): string {
+  if (typeof value !== 'string') throw new Error(`${what} must be a string.`)
+  return value
+}
+function forwardNullableText(value: unknown, what: string): string | null {
+  if (value === null) return null
+  if (typeof value !== 'string') throw new Error(`${what} must be a string or null.`)
+  return value
+}
+function forwardFiniteNumber(value: unknown, what: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error(`${what} must be a finite number.`)
+  return value
+}
+function forwardInteger(value: unknown, what: string, min = 0): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min) {
+    throw new Error(`${what} must be an integer >= ${min}.`)
+  }
+  return value
+}
+function forwardBoolean(value: unknown, what: string): boolean {
+  if (typeof value !== 'boolean') throw new Error(`${what} must be a boolean.`)
+  return value
+}
+function forwardStringList(value: unknown, what: string): string[] {
+  if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) {
+    throw new Error(`${what} must be a list of strings.`)
+  }
+  return value as string[]
+}
+function forwardHash(value: unknown, what: string): string | null {
+  if (value === null) return null
+  if (typeof value !== 'string' || !FORWARD_HEX64.test(value)) {
+    throw new Error(`${what} must be a 64-character lowercase sha256 hex string or null.`)
+  }
+  return value
+}
+function forwardDate(value: unknown, what: string): string {
+  if (typeof value !== 'string' || !FORWARD_DATE_ONLY.test(value)) throw new Error(`${what} must be YYYY-MM-DD.`)
+  const parsed = new Date(`${value}T00:00:00Z`)
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value) {
+    throw new Error(`${what} is not a valid date.`)
+  }
+  return value
+}
+function forwardNullableDate(value: unknown, what: string): string | null {
+  return value === null ? null : forwardDate(value, what)
+}
+function forwardTimestamp(value: unknown, what: string): string {
+  if (typeof value !== 'string' || !FORWARD_TIMESTAMP.test(value) || !Number.isFinite(Date.parse(value))) {
+    throw new Error(`${what} must be an ISO timestamp with a UTC offset.`)
+  }
+  return value
+}
+function forwardSame(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, index) => forwardSame(item, b[index]))
+  }
+  if (isRecord(a) && isRecord(b)) {
+    const aKeys = Object.keys(a)
+    return aKeys.length === Object.keys(b).length &&
+      aKeys.every(key => key in b && forwardSame(a[key], b[key]))
+  }
+  return false
+}
+
+// Python json.dumps(float) uses repr(float): shortest round-trip digits, fixed notation for
+// decimal exponents -4..15 and a two-digit signed exponent otherwise. JS toExponential() gives
+// the same shortest digits but different fixed/scientific boundaries, so rebuild the text.
+function forwardFloatRepr(value: number): string {
+  if (!Number.isFinite(value)) throw new Error('Canonical forward plan JSON cannot contain non-finite numbers.')
+  if (value === 0) return Object.is(value, -0) ? '-0.0' : '0.0'
+  const sign = value < 0 ? '-' : ''
+  const [mantissa, exponentText] = Math.abs(value).toExponential().split('e')
+  const exponent = Number(exponentText)
+  const digits = mantissa.replace('.', '')
+  if (exponent >= -4 && exponent < 16) {
+    if (exponent >= 0) {
+      if (digits.length <= exponent + 1) return `${sign}${digits}${'0'.repeat(exponent + 1 - digits.length)}.0`
+      return `${sign}${digits.slice(0, exponent + 1)}.${digits.slice(exponent + 1)}`
+    }
+    return `${sign}0.${'0'.repeat(-exponent - 1)}${digits}`
+  }
+  const mantissaText = digits.length > 1 ? `${digits[0]}.${digits.slice(1)}` : digits
+  return `${sign}${mantissaText}e${exponent < 0 ? '-' : '+'}${Math.abs(exponent).toString().padStart(2, '0')}`
+}
+
+const FORWARD_FLOAT_PATHS = new Set([
+  'thresholds.min_profit_factor',
+  'candidate.baseline.net_profit',
+  'candidate.baseline.profit_factor',
+])
+
+function forwardKeyCompare(a: string, b: string): number {
+  const left = Array.from(a)
+  const right = Array.from(b)
+  for (let index = 0; index < Math.min(left.length, right.length); index += 1) {
+    const delta = left[index].codePointAt(0)! - right[index].codePointAt(0)!
+    if (delta !== 0) return delta
+  }
+  return left.length - right.length
+}
+
+function encodeForwardValue(value: unknown, path: string): string {
+  if (value === null) return 'null'
+  if (typeof value === 'boolean') return value ? 'true' : 'false'
+  if (typeof value === 'string') return JSON.stringify(value)
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new Error('Canonical forward plan JSON cannot contain non-finite numbers.')
+    return FORWARD_FLOAT_PATHS.has(path) || !Number.isInteger(value) ? forwardFloatRepr(value) : String(value)
+  }
+  if (Array.isArray(value)) return `[${value.map(item => encodeForwardValue(item, path)).join(',')}]`
+  if (isRecord(value)) {
+    return `{${Object.keys(value).sort(forwardKeyCompare)
+      .map(key => `${JSON.stringify(key)}:${encodeForwardValue(value[key], path ? `${path}.${key}` : key)}`)
+      .join(',')}}`
+  }
+  throw new Error('Canonical forward plan JSON only supports plain JSON values.')
+}
+
+/** Python-compatible canonical JSON of the plan content (without plan_id). */
+export function canonicalForwardPlanContent(content: Record<string, unknown>): string {
+  return encodeForwardValue(content, '')
+}
+
+/** SHA-256 of the canonical plan content, hex. `content` must exclude plan_id. */
+export async function computeForwardPlanId(content: Record<string, unknown>): Promise<string> {
+  const subtle = globalThis.crypto?.subtle
+  if (!subtle) throw new Error('Forward plan verification needs Web Crypto (SHA-256), which this browser does not provide.')
+  const digest = await subtle.digest('SHA-256', new TextEncoder().encode(canonicalForwardPlanContent(content)))
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+function validateForwardThresholds(value: unknown, what: string): ForwardThresholds {
+  const obj = forwardRecord(value, what)
+  forwardKeys(obj, what, ['min_days', 'min_trades', 'min_profit_factor'])
+  const min_days = forwardInteger(obj.min_days, `${what}.min_days`)
+  const min_trades = forwardInteger(obj.min_trades, `${what}.min_trades`)
+  const min_profit_factor = forwardFiniteNumber(obj.min_profit_factor, `${what}.min_profit_factor`)
+  if (min_profit_factor < 0) throw new Error(`${what}.min_profit_factor must be >= 0.`)
+  return { min_days, min_trades, min_profit_factor }
+}
+
+function validateForwardCandidate(value: unknown, what: string): ForwardPlanCandidate {
+  const obj = forwardRecord(value, what)
+  forwardKeys(obj, what, [
+    'run_id', 'strategy', 'symbol', 'timeframe', 'source_format', 'source_sha256',
+    'declared_source_sha256', 'baseline',
+  ])
+  const runId = forwardText(obj.run_id, `${what}.run_id`)
+  if (!runId.trim()) throw new Error(`${what}.run_id must not be empty.`)
+  const sourceFormat = forwardText(obj.source_format, `${what}.source_format`)
+  if (!sourceFormat.trim()) throw new Error(`${what}.source_format must not be empty.`)
+  const sourceSha = forwardHash(obj.source_sha256, `${what}.source_sha256`)
+  if (sourceSha === null) throw new Error(`${what}.source_sha256 is required.`)
+  const baseline = forwardRecord(obj.baseline, `${what}.baseline`)
+  forwardKeys(baseline, `${what}.baseline`, ['trades', 'net_profit', 'profit_factor'])
+  const profitFactor = baseline.profit_factor === null ? null : forwardFiniteNumber(baseline.profit_factor, `${what}.baseline.profit_factor`)
+  if (profitFactor !== null && profitFactor < 0) throw new Error(`${what}.baseline.profit_factor must be >= 0 or null.`)
+  return {
+    run_id: runId,
+    strategy: forwardNullableText(obj.strategy, `${what}.strategy`),
+    symbol: forwardNullableText(obj.symbol, `${what}.symbol`),
+    timeframe: forwardNullableText(obj.timeframe, `${what}.timeframe`),
+    source_format: sourceFormat,
+    source_sha256: sourceSha,
+    declared_source_sha256: forwardNullableText(obj.declared_source_sha256, `${what}.declared_source_sha256`),
+    baseline: {
+      trades: forwardInteger(baseline.trades, `${what}.baseline.trades`),
+      net_profit: forwardFiniteNumber(baseline.net_profit, `${what}.baseline.net_profit`),
+      profit_factor: profitFactor,
+    },
+  }
+}
+
+function validateForwardPlanProvenance(value: unknown, what: string): ForwardPlanProvenance {
+  const obj = forwardRecord(value, what)
+  forwardKeys(obj, what, ['manifest_sha256', 'ea_sha256', 'config_sha256', 'ea_sha256_source', 'config_sha256_source'])
+  return {
+    manifest_sha256: forwardHash(obj.manifest_sha256, `${what}.manifest_sha256`),
+    ea_sha256: forwardHash(obj.ea_sha256, `${what}.ea_sha256`),
+    config_sha256: forwardHash(obj.config_sha256, `${what}.config_sha256`),
+    ea_sha256_source: forwardNullableText(obj.ea_sha256_source, `${what}.ea_sha256_source`),
+    config_sha256_source: forwardNullableText(obj.config_sha256_source, `${what}.config_sha256_source`),
+  }
+}
+
+function validateForwardPlanShape(raw: unknown): ForwardPlan {
+  const obj = forwardRecord(raw, 'Forward plan')
+  forwardKeys(obj, 'Forward plan', [
+    'plan_id', 'schema', 'status', 'label', 'registered_at', 'window', 'thresholds', 'candidate',
+    'provenance', 'provenance_limits',
+  ])
+  if (obj.schema !== FORWARD_PLAN_SCHEMA) throw new Error(`Unsupported forward plan schema ${JSON.stringify(obj.schema)}; expected ${FORWARD_PLAN_SCHEMA}.`)
+  if (typeof obj.plan_id !== 'string' || !FORWARD_HEX64.test(obj.plan_id)) {
+    throw new Error('Forward plan plan_id must be a 64-character lowercase sha256 hex string.')
+  }
+  if (obj.status !== 'pending') throw new Error("Forward plan status must be 'pending' (a plan never contains results).")
+  const label = obj.label === null ? null : forwardText(obj.label, 'Forward plan label')
+  const registeredAt = forwardTimestamp(obj.registered_at, 'Forward plan registered_at')
+  const window = forwardRecord(obj.window, 'Forward plan window')
+  forwardKeys(window, 'Forward plan window', ['forward_start'])
+  const forwardStart = forwardDate(window.forward_start, 'Forward plan window.forward_start')
+  const thresholds = validateForwardThresholds(obj.thresholds, 'Forward plan thresholds')
+  const candidate = validateForwardCandidate(obj.candidate, 'Forward plan candidate')
+  const provenance = validateForwardPlanProvenance(obj.provenance, 'Forward plan provenance')
+  const limits = forwardStringList(obj.provenance_limits, 'Forward plan provenance_limits')
+  return {
+    plan_id: obj.plan_id,
+    schema: FORWARD_PLAN_SCHEMA,
+    status: 'pending',
+    label,
+    registered_at: registeredAt,
+    window: { forward_start: forwardStart },
+    thresholds,
+    candidate,
+    provenance,
+    provenance_limits: limits,
+  }
+}
+
+function forwardJson(input: string, maxChars: number, what: string): unknown {
+  if (typeof input !== 'string') throw new Error(`${what} must be JSON text.`)
+  if (input.length > maxChars) {
+    throw new Error(`${what} is too large (${Math.ceil(input.length / 1024)} KB). The limit is ${Math.round(maxChars / 1024)} KB.`)
+  }
+  try {
+    return JSON.parse(input)
+  } catch {
+    throw new Error(`This ${what.toLowerCase()} file is not valid JSON.`)
+  }
+}
+
+async function validateForwardPlanObject(raw: unknown): Promise<ForwardPlan> {
+  const plan = validateForwardPlanShape(raw)
+  const content: Record<string, unknown> = { ...(raw as Record<string, unknown>) }
+  delete content.plan_id
+  const computed = await computeForwardPlanId(content)
+  if (computed !== plan.plan_id) {
+    throw new Error('Forward plan integrity check failed: plan_id does not match the canonical plan content (the plan was changed after registration; register a new plan for new thresholds).')
+  }
+  return plan
+}
+
+/** Strictly parse and verify a forward_plan.json produced by proof.forward_validation register. */
+export async function parseForwardPlan(input: string): Promise<ForwardPlan> {
+  return validateForwardPlanObject(forwardJson(input, MAX_FORWARD_PLAN_CHARS, 'Forward plan'))
+}
+
+function validateForwardStats(value: unknown, what: string): ForwardStats {
+  const obj = forwardRecord(value, what)
+  forwardKeys(obj, what, [
+    'trades', 'net_profit', 'gross_profit', 'gross_loss', 'profit_factor', 'wins', 'losses',
+    'zero_pnl_trades', 'win_rate_pct', 'max_drawdown', 'max_drawdown_pct',
+  ])
+  const trades = forwardInteger(obj.trades, `${what}.trades`)
+  const wins = forwardInteger(obj.wins, `${what}.wins`)
+  const losses = forwardInteger(obj.losses, `${what}.losses`)
+  const zero = forwardInteger(obj.zero_pnl_trades, `${what}.zero_pnl_trades`)
+  const netProfit = forwardFiniteNumber(obj.net_profit, `${what}.net_profit`)
+  const grossProfit = forwardFiniteNumber(obj.gross_profit, `${what}.gross_profit`)
+  const grossLoss = forwardFiniteNumber(obj.gross_loss, `${what}.gross_loss`)
+  const profitFactor = obj.profit_factor === null ? null : forwardFiniteNumber(obj.profit_factor, `${what}.profit_factor`)
+  const winRate = forwardFiniteNumber(obj.win_rate_pct, `${what}.win_rate_pct`)
+  const maxDrawdown = forwardFiniteNumber(obj.max_drawdown, `${what}.max_drawdown`)
+  const maxDrawdownPct = obj.max_drawdown_pct === null ? null : forwardFiniteNumber(obj.max_drawdown_pct, `${what}.max_drawdown_pct`)
+  if (wins + losses + zero !== trades) throw new Error(`${what}.wins/losses/zero_pnl_trades are inconsistent with trades.`)
+  if (grossProfit < 0 || grossLoss > 0) throw new Error(`${what} gross_profit/gross_loss signs are inconsistent.`)
+  if (Math.abs(netProfit - (grossProfit + grossLoss)) > 0.011) throw new Error(`${what}.net_profit is inconsistent with gross_profit + gross_loss.`)
+  if (grossLoss < 0) {
+    if (profitFactor === null) throw new Error(`${what}.profit_factor is missing although gross_loss < 0.`)
+    if (Math.abs(profitFactor - grossProfit / Math.abs(grossLoss)) > 0.00011) throw new Error(`${what}.profit_factor is inconsistent with gross_profit / |gross_loss|.`)
+  } else if (profitFactor !== null) {
+    throw new Error(`${what}.profit_factor must be null when gross_loss is zero.`)
+  }
+  const expectedWinRate = trades ? wins / trades * 100 : 0
+  if (Math.abs(winRate - expectedWinRate) > 0.011) throw new Error(`${what}.win_rate_pct is inconsistent with wins / trades.`)
+  if (maxDrawdown < 0 || (maxDrawdownPct !== null && maxDrawdownPct < 0)) throw new Error(`${what}.max_drawdown must be >= 0.`)
+  return {
+    trades, net_profit: netProfit, gross_profit: grossProfit, gross_loss: grossLoss, profit_factor: profitFactor,
+    wins, losses, zero_pnl_trades: zero, win_rate_pct: winRate, max_drawdown: maxDrawdown,
+    max_drawdown_pct: maxDrawdownPct,
+  }
+}
+
+function validateForwardResultObject(raw: unknown, plan: ForwardPlan): ForwardResult {
+  const obj = forwardRecord(raw, 'Forward result')
+  forwardKeys(obj, 'Forward result', [
+    'schema', 'status', 'plan_id', 'label', 'evaluated_at', 'forward_start', 'as_of', 'elapsed_days',
+    'thresholds', 'criteria', 'stats', 'provisional_stats', 'pending_reasons', 'failure_reasons',
+    'accounting', 'candidate', 'provenance', 'provenance_limits',
+  ])
+  if (obj.schema !== FORWARD_RESULT_SCHEMA) throw new Error(`Unsupported forward result schema ${JSON.stringify(obj.schema)}; expected ${FORWARD_RESULT_SCHEMA}.`)
+  const status = obj.status
+  if (status !== 'pending' && status !== 'passed' && status !== 'failed') {
+    throw new Error('Forward result status must be pending, passed or failed.')
+  }
+  if (typeof obj.plan_id !== 'string' || !FORWARD_HEX64.test(obj.plan_id)) {
+    throw new Error('Forward result plan_id must be a 64-character lowercase sha256 hex string.')
+  }
+  if (obj.plan_id !== plan.plan_id) throw new Error('Forward result plan_id does not match the attached forward plan.')
+  const label = obj.label === null ? null : forwardText(obj.label, 'Forward result label')
+  if (label !== plan.label) throw new Error('Forward result label does not match the attached forward plan.')
+  const evaluatedAt = forwardTimestamp(obj.evaluated_at, 'Forward result evaluated_at')
+  const forwardStart = forwardDate(obj.forward_start, 'Forward result forward_start')
+  if (forwardStart !== plan.window.forward_start) throw new Error('Forward result forward_start does not match the attached forward plan.')
+  const asOf = forwardDate(obj.as_of, 'Forward result as_of')
+  if (asOf < forwardStart) throw new Error('Forward result as_of must not be before forward_start.')
+  const elapsedDays = forwardInteger(obj.elapsed_days, 'Forward result elapsed_days')
+  const dayMillis = Date.parse(`${asOf}T00:00:00Z`) - Date.parse(`${forwardStart}T00:00:00Z`)
+  if (elapsedDays !== Math.round(dayMillis / 86_400_000)) {
+    throw new Error('Forward result elapsed_days is inconsistent with as_of - forward_start.')
+  }
+  const thresholds = validateForwardThresholds(obj.thresholds, 'Forward result thresholds')
+  if (!forwardSame(thresholds, plan.thresholds)) throw new Error("Forward result thresholds do not match the attached plan's frozen thresholds.")
+  const candidate = validateForwardCandidate(obj.candidate, 'Forward result candidate')
+  if (!forwardSame(candidate, plan.candidate)) throw new Error('Forward result candidate does not match the attached forward plan.')
+
+  const provenanceObj = forwardRecord(obj.provenance, 'Forward result provenance')
+  forwardKeys(provenanceObj, 'Forward result provenance', [
+    'source_sha256', 'source_format', 'declared_source_sha256', 'manifest_sha256', 'ea_sha256', 'config_sha256',
+  ])
+  const sourceSha = forwardHash(provenanceObj.source_sha256, 'Forward result provenance.source_sha256')
+  if (sourceSha === null) throw new Error('Forward result provenance.source_sha256 is required.')
+  const sourceFormat = forwardText(provenanceObj.source_format, 'Forward result provenance.source_format')
+  if (!sourceFormat.trim()) throw new Error('Forward result provenance.source_format must not be empty.')
+  const provenance: ForwardResultProvenance = {
+    source_sha256: sourceSha,
+    source_format: sourceFormat,
+    declared_source_sha256: forwardNullableText(provenanceObj.declared_source_sha256, 'Forward result provenance.declared_source_sha256'),
+    manifest_sha256: forwardHash(provenanceObj.manifest_sha256, 'Forward result provenance.manifest_sha256'),
+    ea_sha256: forwardHash(provenanceObj.ea_sha256, 'Forward result provenance.ea_sha256'),
+    config_sha256: forwardHash(provenanceObj.config_sha256, 'Forward result provenance.config_sha256'),
+  }
+  if (provenance.manifest_sha256 !== plan.provenance.manifest_sha256 ||
+    provenance.ea_sha256 !== plan.provenance.ea_sha256 ||
+    provenance.config_sha256 !== plan.provenance.config_sha256) {
+    throw new Error('Forward result provenance hashes do not match the attached plan provenance.')
+  }
+  const limits = forwardStringList(obj.provenance_limits, 'Forward result provenance_limits')
+  if (!forwardSame(limits, plan.provenance_limits)) throw new Error('Forward result provenance_limits do not match the attached forward plan.')
+
+  const pendingReasons = forwardStringList(obj.pending_reasons, 'Forward result pending_reasons')
+  const failureReasons = forwardStringList(obj.failure_reasons, 'Forward result failure_reasons')
+  if (!pendingReasons.every(reason => reason.trim()) || !failureReasons.every(reason => reason.trim())) {
+    throw new Error('Forward result reasons must be non-empty strings.')
+  }
+
+  const accountingObj = forwardRecord(obj.accounting, 'Forward result accounting')
+  forwardKeys(accountingObj, 'Forward result accounting', [
+    'input_trades', 'included_trades', 'pre_window_leakage', 'pre_window_leakage_by_close_time',
+    'pre_window_leakage_by_open_time', 'post_window_excluded',
+  ])
+  const accounting: ForwardAccounting = {
+    input_trades: forwardInteger(accountingObj.input_trades, 'Forward result accounting.input_trades'),
+    included_trades: forwardInteger(accountingObj.included_trades, 'Forward result accounting.included_trades'),
+    pre_window_leakage: forwardInteger(accountingObj.pre_window_leakage, 'Forward result accounting.pre_window_leakage'),
+    pre_window_leakage_by_close_time: forwardInteger(accountingObj.pre_window_leakage_by_close_time, 'Forward result accounting.pre_window_leakage_by_close_time'),
+    pre_window_leakage_by_open_time: forwardInteger(accountingObj.pre_window_leakage_by_open_time, 'Forward result accounting.pre_window_leakage_by_open_time'),
+    post_window_excluded: forwardInteger(accountingObj.post_window_excluded, 'Forward result accounting.post_window_excluded'),
+  }
+  if (accounting.pre_window_leakage !== accounting.pre_window_leakage_by_close_time + accounting.pre_window_leakage_by_open_time) {
+    throw new Error('Forward result accounting.pre_window_leakage is inconsistent with its by-close/by-open counts.')
+  }
+  if (accounting.input_trades !== accounting.included_trades + accounting.pre_window_leakage + accounting.post_window_excluded) {
+    throw new Error('Forward result accounting counts are inconsistent: input_trades != included + leakage + post_window.')
+  }
+
+  const stats = obj.stats === null ? null : validateForwardStats(obj.stats, 'Forward result stats')
+  const provisionalStats = obj.provisional_stats === null ? null : validateForwardStats(obj.provisional_stats, 'Forward result provisional_stats')
+  if (status === 'pending') {
+    if (stats !== null || provisionalStats === null) {
+      throw new Error('Forward result stats are inconsistent with a pending status (stats must be null and provisional_stats present).')
+    }
+  } else if (stats === null || provisionalStats !== null) {
+    throw new Error(`Forward result stats are inconsistent with a ${status} status (stats required, provisional_stats must be null).`)
+  }
+  const finalStats = (stats ?? provisionalStats) as ForwardStats
+  if (finalStats.trades !== accounting.included_trades) {
+    throw new Error('Forward result stats.trades is inconsistent with accounting.included_trades.')
+  }
+
+  const cObj = forwardRecord(obj.criteria, 'Forward result criteria')
+  forwardKeys(cObj, 'Forward result criteria', [
+    'min_days', 'min_trades', 'data_coverage', 'net_profit_positive', 'profit_factor_at_least',
+  ])
+
+  const md = forwardRecord(cObj.min_days, 'Forward result criteria.min_days')
+  forwardKeys(md, 'Forward result criteria.min_days', ['required', 'actual', 'met'])
+  const mdRequired = forwardInteger(md.required, 'Forward result criteria.min_days.required')
+  const mdActual = forwardInteger(md.actual, 'Forward result criteria.min_days.actual')
+  const mdMet = forwardBoolean(md.met, 'Forward result criteria.min_days.met')
+  if (mdRequired !== plan.thresholds.min_days) throw new Error('Forward result criteria.min_days.required does not match the frozen threshold.')
+  if (mdActual !== elapsedDays) throw new Error('Forward result criteria.min_days.actual is inconsistent with elapsed_days.')
+  if (mdMet !== (mdActual >= mdRequired)) throw new Error('Forward result criteria.min_days.met is inconsistent with actual >= required.')
+
+  const mt = forwardRecord(cObj.min_trades, 'Forward result criteria.min_trades')
+  forwardKeys(mt, 'Forward result criteria.min_trades', ['required', 'actual', 'met'])
+  const mtRequired = forwardInteger(mt.required, 'Forward result criteria.min_trades.required')
+  const mtActual = forwardInteger(mt.actual, 'Forward result criteria.min_trades.actual')
+  const mtMet = forwardBoolean(mt.met, 'Forward result criteria.min_trades.met')
+  if (mtRequired !== plan.thresholds.min_trades) throw new Error('Forward result criteria.min_trades.required does not match the frozen threshold.')
+  if (mtActual !== finalStats.trades) throw new Error('Forward result criteria.min_trades.actual is inconsistent with stats.trades.')
+  if (mtMet !== (mtActual >= mtRequired)) throw new Error('Forward result criteria.min_trades.met is inconsistent with actual >= required.')
+
+  const dc = forwardRecord(cObj.data_coverage, 'Forward result criteria.data_coverage')
+  forwardKeys(dc, 'Forward result criteria.data_coverage', [
+    'required_through', 'declared_to_date', 'last_trade_close_date', 'data_through', 'met',
+  ])
+  const dcRequired = forwardDate(dc.required_through, 'Forward result criteria.data_coverage.required_through')
+  const dcDeclared = forwardNullableDate(dc.declared_to_date, 'Forward result criteria.data_coverage.declared_to_date')
+  const dcLastClose = forwardNullableDate(dc.last_trade_close_date, 'Forward result criteria.data_coverage.last_trade_close_date')
+  const dcThrough = forwardNullableDate(dc.data_through, 'Forward result criteria.data_coverage.data_through')
+  const dcMet = forwardBoolean(dc.met, 'Forward result criteria.data_coverage.met')
+  if (dcRequired !== asOf) throw new Error('Forward result criteria.data_coverage.required_through must equal as_of.')
+  const knownDates = [dcDeclared, dcLastClose].filter((day): day is string => day !== null).sort()
+  const expectedThrough = knownDates.length ? knownDates[knownDates.length - 1] : null
+  if (dcThrough !== expectedThrough) {
+    throw new Error('Forward result criteria.data_coverage.data_through is inconsistent with declared_to_date / last_trade_close_date.')
+  }
+  if (dcMet !== (dcThrough !== null && dcThrough >= asOf)) {
+    throw new Error('Forward result criteria.data_coverage.met is inconsistent with data_through >= as_of.')
+  }
+
+  const np = forwardRecord(cObj.net_profit_positive, 'Forward result criteria.net_profit_positive')
+  forwardKeys(np, 'Forward result criteria.net_profit_positive', ['requirement', 'actual', 'met'])
+  if (np.requirement !== '> 0') throw new Error('Forward result criteria.net_profit_positive.requirement must be "> 0".')
+  const npActual = forwardFiniteNumber(np.actual, 'Forward result criteria.net_profit_positive.actual')
+  const npMet = forwardBoolean(np.met, 'Forward result criteria.net_profit_positive.met')
+  if (npActual !== finalStats.net_profit) throw new Error('Forward result criteria.net_profit_positive.actual is inconsistent with stats.net_profit.')
+  if (npMet !== (npActual > 0)) throw new Error('Forward result criteria.net_profit_positive.met is inconsistent with actual > 0.')
+
+  const pf = forwardRecord(cObj.profit_factor_at_least, 'Forward result criteria.profit_factor_at_least')
+  forwardKeys(pf, 'Forward result criteria.profit_factor_at_least', ['required', 'actual', 'met'])
+  const pfRequired = forwardFiniteNumber(pf.required, 'Forward result criteria.profit_factor_at_least.required')
+  const pfActual = pf.actual === null ? null : forwardFiniteNumber(pf.actual, 'Forward result criteria.profit_factor_at_least.actual')
+  const pfMet = forwardBoolean(pf.met, 'Forward result criteria.profit_factor_at_least.met')
+  if (pfRequired !== plan.thresholds.min_profit_factor) throw new Error('Forward result criteria.profit_factor_at_least.required does not match the frozen threshold.')
+  if (pfActual !== finalStats.profit_factor) throw new Error('Forward result criteria.profit_factor_at_least.actual is inconsistent with stats.profit_factor.')
+  if (pfMet !== (pfActual !== null && pfActual >= pfRequired)) {
+    throw new Error('Forward result criteria.profit_factor_at_least.met is inconsistent with actual >= required (a null profit factor is not a pass).')
+  }
+
+  const derived: ForwardResultStatusName = !(mdMet && mtMet && dcMet) ? 'pending' : (npMet && pfMet ? 'passed' : 'failed')
+  if (status !== derived) {
+    throw new Error(`Forward result status "${status}" is inconsistent with its criteria (derived "${derived}").`)
+  }
+  const expectedPendingCount = [mdMet, mtMet, dcMet].filter(met => !met).length
+  const expectedFailureCount = derived === 'failed' ? [npMet, pfMet].filter(met => !met).length : 0
+  if (pendingReasons.length !== expectedPendingCount) {
+    throw new Error('Forward result pending_reasons are inconsistent with the unmet criteria (pending_reasons count does not match).')
+  }
+  if (failureReasons.length !== expectedFailureCount) {
+    throw new Error('Forward result failure_reasons are inconsistent with the unmet criteria (failure_reasons count does not match).')
+  }
+
+  return {
+    schema: FORWARD_RESULT_SCHEMA,
+    status,
+    plan_id: obj.plan_id,
+    label,
+    evaluated_at: evaluatedAt,
+    forward_start: forwardStart,
+    as_of: asOf,
+    elapsed_days: elapsedDays,
+    thresholds,
+    criteria: {
+      min_days: { required: mdRequired, actual: mdActual, met: mdMet },
+      min_trades: { required: mtRequired, actual: mtActual, met: mtMet },
+      data_coverage: {
+        required_through: dcRequired, declared_to_date: dcDeclared, last_trade_close_date: dcLastClose,
+        data_through: dcThrough, met: dcMet,
+      },
+      net_profit_positive: { requirement: '> 0', actual: npActual, met: npMet },
+      profit_factor_at_least: { required: pfRequired, actual: pfActual, met: pfMet },
+    },
+    stats,
+    provisional_stats: provisionalStats,
+    pending_reasons: pendingReasons,
+    failure_reasons: failureReasons,
+    accounting,
+    candidate,
+    provenance,
+    provenance_limits: limits,
+  }
+}
+
+/** Strictly parse a forward result against its registered plan (schema, plan_id, criteria, stats). */
+export function parseForwardResult(input: string, plan: ForwardPlan): ForwardResult {
+  return validateForwardResultObject(forwardJson(input, MAX_FORWARD_RESULT_CHARS, 'Forward result'), plan)
+}
+
+/** UI status: PENDING with no result or a pending result; PASSED/FAILED only for a matching result. */
+export function deriveForwardStatus(plan: ForwardPlan, result: ForwardResult | null): ForwardStatusName {
+  if (!result || result.plan_id !== plan.plan_id) return 'PENDING'
+  if (result.status === 'passed') return 'PASSED'
+  if (result.status === 'failed') return 'FAILED'
+  return 'PENDING'
+}
+
+/** Text of the keyed "Forward validation ..." caveat bullet (the title carries the status). */
+export function deriveForwardCaveat(plan: ForwardPlan, result: ForwardResult | null): string {
+  const status = deriveForwardStatus(plan, result)
+  const head = `plan ${plan.plan_id.slice(0, 12)} registered ${plan.registered_at.slice(0, 10)};`
+  const thresholds = `${plan.thresholds.min_days} days / ${plan.thresholds.min_trades} trades / PF ≥ ${plan.thresholds.min_profit_factor.toFixed(2)}`
+  const tail = 'This is evidence from submitted forward data, not a guarantee or live-trading approval.'
+  if (!result || result.plan_id !== plan.plan_id) {
+    return `${head} no evaluation result attached yet; forward window starts ${plan.window.forward_start} with frozen criteria ${thresholds}. ${tail}`
+  }
+  if (result.status === 'passed') {
+    const stats = result.stats as ForwardStats
+    const pf = stats.profit_factor === null ? 'undefined' : stats.profit_factor.toFixed(2)
+    return `${head} evaluated as of ${result.as_of}: ${result.elapsed_days} elapsed days and ${stats.trades} forward trades with PF ${pf} met the frozen criteria (${thresholds}). ${tail}`
+  }
+  if (result.status === 'failed') {
+    return `${head} evaluated as of ${result.as_of}: FAILED the frozen criteria — ${result.failure_reasons.join('; ')}. ${tail}`
+  }
+  return `${head} evaluation as of ${result.as_of} is still ${status} after ${result.elapsed_days} elapsed days — ${result.pending_reasons.join('; ')}. ${tail}`
+}
+
+export function forwardProofStorageKey(runId: string): string {
+  return `piplens.forwardproof.${runId}`
+}
+
+function writeForwardEvidence(runId: string, evidence: ForwardEvidence, storage?: ProofStorage): void {
+  const payload = evidence.result ? { plan: evidence.plan, result: evidence.result } : { plan: evidence.plan }
+  const json = JSON.stringify(payload)
+  if (json.length > MAX_FORWARD_STORAGE_CHARS) {
+    throw new Error(`Forward evidence is too large to save (${Math.ceil(json.length / 1024)} KB). The limit is ${Math.round(MAX_FORWARD_STORAGE_CHARS / 1024)} KB.`)
+  }
+  try {
+    getStorage(storage).setItem(forwardProofStorageKey(runId), json)
+  } catch (error) {
+    throw new Error(`Could not save the forward evidence to this browser’s local storage (quota exceeded or storage unavailable): ${errorText(error)}`)
+  }
+}
+
+/** Load one run's stored {plan, result?}; corrupt/tampered storage is reported, never trusted. */
+export async function loadStoredForwardProof(
+  runId: string,
+  storage?: ProofStorage,
+): Promise<{ evidence: ForwardEvidence | null; error: string }> {
+  let raw: string | null
+  try {
+    raw = getStorage(storage).getItem(forwardProofStorageKey(runId))
+  } catch (error) {
+    return { evidence: null, error: `Stored forward evidence could not be read: ${errorText(error)}` }
+  }
+  if (!raw) return { evidence: null, error: '' }
+  try {
+    if (raw.length > MAX_FORWARD_STORAGE_CHARS) throw new Error('stored forward evidence is too large')
+    const stored: unknown = JSON.parse(raw)
+    const wrapper = forwardRecord(stored, 'Stored forward evidence')
+    forwardKeys(wrapper, 'Stored forward evidence', ['plan', 'result'].filter(key => key in wrapper))
+    if (!('plan' in wrapper)) throw new Error('stored forward evidence is missing "plan"')
+    const plan = await validateForwardPlanObject(wrapper.plan)
+    const result = wrapper.result === undefined || wrapper.result === null
+      ? null
+      : validateForwardResultObject(wrapper.result, plan)
+    return { evidence: { plan, result }, error: '' }
+  } catch (error) {
+    return { evidence: null, error: `Stored forward evidence could not be loaded: ${errorText(error)}` }
+  }
+}
+
+/**
+ * Validate + persist a forward plan for one run. A result is kept only when the new plan has the
+ * same plan_id; attaching a different plan drops the old result. Throws on validation/quota failure.
+ */
+export async function storeForwardPlanText(
+  runId: string,
+  input: string,
+  current: ForwardEvidence | null,
+  storage?: ProofStorage,
+): Promise<ForwardEvidence> {
+  const plan = await parseForwardPlan(input)
+  let result: ForwardResult | null = null
+  if (current?.result && current.result.plan_id === plan.plan_id) {
+    try {
+      result = parseForwardResult(JSON.stringify(current.result), plan)
+    } catch {
+      result = null
+    }
+  }
+  const evidence: ForwardEvidence = { plan, result }
+  writeForwardEvidence(runId, evidence, storage)
+  return evidence
+}
+
+/** Validate a forward result against the attached plan and persist it. Throws on mismatch/quota. */
+export function storeForwardResultText(
+  runId: string,
+  input: string,
+  plan: ForwardPlan,
+  storage?: ProofStorage,
+): ForwardEvidence {
+  const result = parseForwardResult(input, plan)
+  const evidence: ForwardEvidence = { plan, result }
+  writeForwardEvidence(runId, evidence, storage)
+  return evidence
+}
+
+export function removeStoredForwardResult(runId: string, plan: ForwardPlan, storage?: ProofStorage): void {
+  try {
+    writeForwardEvidence(runId, { plan, result: null }, storage)
+  } catch (error) {
+    throw new Error(`Could not remove the stored forward result: ${errorText(error)}`)
+  }
+}
+
+export function removeStoredForwardProof(runId: string, storage?: ProofStorage): void {
+  try {
+    getStorage(storage).removeItem(forwardProofStorageKey(runId))
+  } catch (error) {
+    throw new Error(`Could not remove the stored forward evidence: ${errorText(error)}`)
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Keyed Vetting caveat list. Replaces only the bullets backed by attached evidence.
 // ---------------------------------------------------------------------------
 export type VettingCaveat = { id: string; title: string; text: string; testId?: string }
@@ -1997,6 +2740,7 @@ export function deriveVettingCaveats(input: {
   barGate?: Pick<BarGateView, 'status' | 'caveat'> | null
   alteredGate?: Pick<AlteredGateView, 'status' | 'caveat'> | null
   lateFillGate?: Pick<LateFillGateView, 'status' | 'caveat'> | null
+  forward?: { status: ForwardStatusName; caveat: string } | null
 } = {}): VettingCaveat[] {
   const caveats: VettingCaveat[] = [{
     id: 'retrospective-holdout',
@@ -2055,5 +2799,13 @@ export function deriveVettingCaveats(input: {
     title: 'No live approval.',
     text: 'Even a full pass only earns independent forward/demo testing; it does not prove future profitability or remove overfitting risk.',
   })
+  if (input.forward) {
+    caveats.push({
+      id: 'forward-validation-caveat',
+      testId: 'forward-validation-caveat',
+      title: `Forward validation ${input.forward.status}:`,
+      text: input.forward.caveat,
+    })
+  }
   return caveats
 }

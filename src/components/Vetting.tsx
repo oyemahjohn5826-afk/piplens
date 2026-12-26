@@ -13,12 +13,13 @@ import ProofEvidence, { ProofRowsTable } from './ProofEvidence'
 import BarProofEvidence from './BarProofEvidence'
 import AlteredHistoryEvidence from './AlteredHistoryEvidence'
 import LateFillEvidence from './LateFillEvidence'
+import ForwardEvidence from './ForwardEvidence'
 import {
   applyAlteredGate, applyBarGate, applyLateFillGate, applyProofGate, deriveAlteredGate, deriveBarGate,
-  deriveLateFillGate, deriveProofGate, deriveVettingCaveats, loadStoredAlteredProof, loadStoredBarProof,
-  loadStoredLateFillProof, loadStoredProof,
+  deriveForwardCaveat, deriveForwardStatus, deriveLateFillGate, deriveProofGate, deriveVettingCaveats,
+  loadStoredAlteredProof, loadStoredBarProof, loadStoredForwardProof, loadStoredLateFillProof, loadStoredProof,
   type AlteredHistoryEvidence as AlteredHistoryEvidenceModel, type BarBenchmark, type LateFillEvidence as LateFillEvidenceModel,
-  type ProofManifest, type ProofRow,
+  type ForwardEvidence as ForwardEvidenceModel, type ProofManifest, type ProofRow,
 } from '../proofModel'
 
 type GateStatus = 'pass' | 'fail' | 'insufficient'
@@ -395,6 +396,8 @@ export default function Vetting({ run }: { run: RunPayload }) {
   const [alteredStoredError, setAlteredStoredError] = useState('')
   const [lateFillEvidence, setLateFillEvidence] = useState<LateFillEvidenceModel | null>(null)
   const [lateFillStoredError, setLateFillStoredError] = useState('')
+  const [forwardEvidence, setForwardEvidence] = useState<ForwardEvidenceModel | null>(null)
+  const [forwardStoredError, setForwardStoredError] = useState('')
 
   useEffect(() => {
     let cancelled = false
@@ -413,6 +416,13 @@ export default function Vetting({ run }: { run: RunPayload }) {
     const storedLateFill = loadStoredLateFillProof(run.id)
     setLateFillEvidence(storedLateFill.evidence)
     setLateFillStoredError(storedLateFill.error)
+    setForwardEvidence(null)
+    setForwardStoredError('')
+    void loadStoredForwardProof(run.id).then(storedForward => {
+      if (cancelled) return
+      setForwardEvidence(storedForward.evidence)
+      setForwardStoredError(storedForward.error)
+    })
     apiGet<VettingReport>(`/api/runs/${encodeURIComponent(run.id)}/vet`)
       .then(data => {
         if (cancelled) return
@@ -490,6 +500,7 @@ export default function Vetting({ run }: { run: RunPayload }) {
       {barEvidence&&<span className="tag-chip" data-testid="barproof-attached-chip">Bar benchmark attached</span>}
       {alteredEvidence&&<span className="tag-chip" data-testid="alteredproof-attached-chip">Altered-history evidence attached</span>}
       {lateFillEvidence&&<span className="tag-chip" data-testid="latefillproof-attached-chip">Late-fill evidence attached</span>}
+      {forwardEvidence&&<span className="tag-chip" data-testid="forwardproof-attached-chip">Forward validation {deriveForwardStatus(forwardEvidence.plan, forwardEvidence.result)}</span>}
       {STATIC_MODE&&isUploadedId(run.id)&&<span className="tag-chip" data-testid="vet-uploaded-label">Uploaded on this device</span>}
       <button type="button" className="vet-btn-secondary" onClick={downloadJson} disabled={!report}>
         <Download size={13} aria-hidden="true" /> Download JSON
@@ -519,7 +530,12 @@ export default function Vetting({ run }: { run: RunPayload }) {
   const barGate = barEvidence ? deriveBarGate(barEvidence, report.run) : null
   const alteredGate = alteredEvidence ? deriveAlteredGate(alteredEvidence) : null
   const lateFillGate = lateFillEvidence ? deriveLateFillGate(lateFillEvidence) : null
-  const caveats = deriveVettingCaveats({ barGate, alteredGate, lateFillGate })
+  const forwardStatus = forwardEvidence ? deriveForwardStatus(forwardEvidence.plan, forwardEvidence.result) : null
+  const forwardCaveat = forwardEvidence ? deriveForwardCaveat(forwardEvidence.plan, forwardEvidence.result) : null
+  const caveats = deriveVettingCaveats({
+    barGate, alteredGate, lateFillGate,
+    forward: forwardStatus && forwardCaveat ? { status: forwardStatus, caveat: forwardCaveat } : null,
+  })
   const baseline = reportGate(displayReport, 'baseline')
   const holdout = reportGate(displayReport, 'holdout')
   const noise = reportGate(displayReport, 'noise')
@@ -615,6 +631,13 @@ export default function Vetting({ run }: { run: RunPayload }) {
       evidence={lateFillEvidence}
       storedError={lateFillStoredError}
       onEvidenceChange={evidence => { setLateFillEvidence(evidence); setLateFillStoredError('') }}
+    />
+    <ForwardEvidence
+      key={`forward-${run.id}`}
+      runId={run.id}
+      evidence={forwardEvidence}
+      storedError={forwardStoredError}
+      onEvidenceChange={evidence => { setForwardEvidence(evidence); setForwardStoredError('') }}
     />
 
     {STATIC_MODE&&<section className="card p-4 md:p-5" aria-labelledby="vet-browser-title" data-testid="vet-browser-note">

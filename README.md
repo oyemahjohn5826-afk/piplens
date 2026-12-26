@@ -31,7 +31,8 @@ this account requires a public repository. The app is hosted on GitHub Pages.
   Vetting form inputs and re-run results are kept in memory for the open tab only — they reset on
   reload — except an attached proof manifest (`piplens.proof.<runId>`), bar-history benchmark
   evidence (`piplens.barproof.<runId>`), altered-history replay evidence
-  (`piplens.alteredproof.<runId>`) and late-fill replay evidence (`piplens.latefillproof.<runId>`),
+  (`piplens.alteredproof.<runId>`), late-fill replay evidence (`piplens.latefillproof.<runId>`) and
+  forward-validation evidence (`piplens.forwardproof.<runId>`, one JSON object `{plan, result?}`),
   which are saved per run in localStorage so the evidence panels and their derived gates return on reload.
   Only the uploaded report payload itself is persisted in IndexedDB. Exports are built on demand.
 - **Real-execution proof in Vetting (browser and local):** use **Attach proof manifest (.json)** to
@@ -118,15 +119,65 @@ this account requires a public repository. The app is hosted on GitHub Pages.
   deterministic N-bar eligibility, no order queue, partial fills or live-broker simulation, one
   week / one HF engine slice — not out-of-sample. While attached it also replaces the "Late-fill is
   a proxy" caveat. With no late-fill evidence the original delay gate and caveat are unchanged.
-- **All four evidence files compose:** proof manifest, bar benchmark, altered-history and late-fill
+  Unit check: `node --test tests/altered_late_proof_model.test.mjs`. Static QA: `python tests/qa_full_proof_ui.py`.
+- **Forward-validation plan & result in Vetting (browser and local, separate from the seven gates):**
+  use **Attach forward plan (.json)** to load the `forward_plan.json` written by
+  `proof.forward_validation register` (schema `piplens.forward_validation.plan/1`). The real
+  registered HYDRA plan at `proof/results/forward-validation/hydra/forward_plan.json` has `plan_id`
+  `1fe6942487810d475ad8f0ffac1c0271952f48ff042efd4b592d1ce10800e7a9`, `forward_start` 2026-12-26 and
+  frozen thresholds 30 days / 30 trades / PF ≥ 1.20 — it is **PENDING**, not a pass. The browser
+  strictly validates the plan shape (schema, status `pending`, 64-hex `plan_id`, thresholds, window,
+  ISO-UTC `registered_at`, candidate, baseline, provenance, limits; unknown fields/malformed shapes
+  rejected) and recomputes the Python-compatible canonical-JSON SHA-256 over the plan content
+  excluding `plan_id` (sorted keys, compact separators, `ensure_ascii=False`, Python float repr) via
+  Web Crypto. Any edited threshold, forward start, registration time, candidate field or stale
+  `plan_id` is rejected inline and nothing is attached. Then optionally use **Attach forward result
+  (.json)** for the JSON written by `proof.forward_validation evaluate` (schema
+  `piplens.forward_validation.result/1`). A result is accepted only against the attached plan:
+  `plan_id`, thresholds, candidate, label, forward_start and plan provenance/limits must agree; the
+  schema and status (`pending`/`passed`/`failed`), finite stats (wins+losses+zero = trades, PF and
+  win rate recomputed from gross values, net = gross profit + gross loss), accounting counts
+  (`included = input − pre-window leakage − post-window`), dates/`elapsed_days`, the five criteria
+  actuals/flags and the pending/failure reason counts are checked; status is re-derived from the
+  criteria and must match, so a forged `passed`/`failed` file or a `null` profit factor never passes.
+  With no result (or a `pending` result) the badge is **PENDING** and provisional stats are labelled
+  NOT validation evidence; **PASSED** only for a matching evaluated pass, **FAILED** for a matching
+  evaluated failure. Evidence is stored per run as one JSON object `{plan, result?}` under
+  `piplens.forwardproof.<runId>` (500,000-char cap per input, 1,000,000-char stored-object cap;
+  quota/unavailable errors and corrupt/tampered stored evidence are reported inline and never
+  trusted). **Remove forward result** keeps the plan and returns to PENDING; **Remove forward plan**
+  clears everything. The card shows candidate run/strategy/symbol/timeframe, short + full plan_id,
+  forward_start, registered_at, frozen thresholds, baseline trades/net/PF, candidate source +
+  declared source hashes, EA/config/manifest provenance hashes (real plan: not supplied), limits,
+  and when present evaluated_at, as_of, elapsed days, stats or provisional stats, the criteria table
+  (required / actual / met), pending and failure reasons, source SHA-256/format and accounting.
+  Local paths are never rendered. A small header chip shows `Forward validation PENDING|PASSED|FAILED`.
+  When forward evidence is attached, the "What this does not prove" list **appends** a keyed
+  `Forward validation PENDING|PASSED|FAILED:` bullet (plan short id, registered date, status detail,
+  and "This is evidence from submitted forward data, not a guarantee or live-trading approval."); the
+  original five bullets — including "No live approval." and the retrospective-holdout bullet — stay
+  unchanged. With no forward evidence the original five-bullet list is unchanged. **Forward
+  validation is not an eighth automated gate:** it never changes the seven gate cards, their
+  pass/fail/insufficient counts, verdict word, headline or charts. Limits: the browser proves only
+  that the attached files are internally consistent and that `plan_id` matches its content; it cannot
+  independently verify the EA/config actually ran, that data came from a broker, or that a
+  consistently forged result was not submitted; `plan_id` is an integrity hash, not an external
+  timestamp/notarisation. Synthetic QA fixtures (statements evaluated in test temp via the CLI)
+  exercise pending/failed/passed UI states only; they are **not committed evidence and do not mean
+  the HYDRA strategy is forward validated**. Unit check: `node --test tests/forward_proof_model.test.mjs`.
+  Static QA: `python tests/qa_forward_proof_ui.py` (after the static build above; log
+  `qa_forward_proof_ui.log`, screenshot `screenshots/forward_proof_ui.png`).
+- **The four gate-backed evidence files compose; forward validation is separate evidence:** proof manifest, bar benchmark, altered-history and late-fill
   may be attached simultaneously. The rendered chain is base report → proof (`parameter_grid`) →
   bar evidence (`random`) → altered-history (`noise`) → late-fill (`delay`); each step replaces only
   its own gate, then the passed/failed/insufficient counts and verdict are recomputed from the final
   seven rendered gates. The "What this does not prove" list is built from keyed caveats, so attached
   evidence replaces only its own bullet; "Retrospective holdout" and "No live approval" always remain
-  (forward validation is still not attached). With all four real HYDRA files attached the rendered
-  verdict is **REJECT** with 6 pass / 1 fail / 0 need-data: noise/altered-history is the one FAIL
-  (93/100, worst −$129.61), and baseline, holdout, Monte Carlo, random, delay and parameter_grid pass.
+  and the forward-validation bullet is appended only when a forward plan is attached. With all four
+  real HYDRA files attached the rendered verdict is **REJECT** with 6 pass / 1 fail / 0 need-data:
+  noise/altered-history is the one FAIL (93/100, worst −$129.61), and baseline, holdout, Monte Carlo,
+  random, delay and parameter_grid pass. Attaching forward-validation evidence does not alter that
+  verdict or those counts.
 - **The built-in snapshot is still static:** the 20 stored runs and their precomputed default
   vetting reports/exports under `public/static/` are generated at build time. Uploaded runs
   are layered on top in the selector (e.g. `20 snapshot + 1 uploaded`). The snapshot is frozen
