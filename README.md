@@ -16,10 +16,9 @@ independent implementation and is not affiliated with or endorsed by FX Blue.
 The hosted browser edition is live at <https://oyemahjohn5826-afk.github.io/piplens/>. It needs
 no FastAPI server, SQLite or Node at runtime: the SPA ships the MT5 parser, analytics, vetting
 engine and Excel/CSV exporter to the page. The repository is public because GitHub Pages on
-this account requires a public repository. (Cloudflare deploy is not configured — no auth —
-so the app is hosted on GitHub Pages only.)
+this account requires a public repository. The app is hosted on GitHub Pages.
 
-- **Works in the hosted browser edition:** all 19 built-in snapshot runs plus your own MT5
+- **Works in the hosted browser edition:** all 20 built-in snapshot runs plus your own MT5
   Strategy Tester reports (`.html` / `.htm` / `.xml` / `.csv`, up to 100 MB, parsed in the
   browser); every tab — **Overview · Analysis · Stats · Risk · Vetting · Widgets · Excel**;
   configurable seven-gate **Vetting** re-run in the browser; browser-built
@@ -31,9 +30,9 @@ so the app is hosted on GitHub Pages only.)
   Uploads are not synced across devices or browsers, and clearing site data loses them.
   Vetting form inputs and results are kept in memory for the open tab only — they reset on
   reload; only the uploaded report payload itself is persisted. Exports are built on demand.
-- **The built-in snapshot is still static:** the 19 stored runs and their precomputed default
+- **The built-in snapshot is still static:** the 20 stored runs and their precomputed default
   vetting reports/exports under `public/static/` are generated at build time. Uploaded runs
-  are layered on top in the selector (e.g. `19 snapshot + 1 uploaded`). The snapshot is frozen
+  are layered on top in the selector (e.g. `20 snapshot + 1 uploaded`). The snapshot is frozen
   until rebuilt, and nothing shown is live trading data.
 - **Shared gates, different PRNG:** Vetting uses the same gates and report-only limits in both
   editions, but browser simulations use a deterministic JS PRNG, so sample values (for example

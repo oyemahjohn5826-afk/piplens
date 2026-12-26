@@ -290,10 +290,10 @@ def desktop_flow(browser) -> None:
     import_btn = page.get_by_role("button", name="Import report", exact=True)
     assert import_btn.is_visible() and import_btn.is_enabled(), "Import report missing in static mode"
     assert page.locator('input[data-testid="import-file"]').count() == 1, "header file input missing"
-    assert page.locator("select.run-select option").count() == 19, "fresh context should show 19 snapshot runs"
-    assert "19 snapshot + 0 uploaded" in body, "run count line should read 19 snapshot + 0 uploaded"
+    assert page.locator("select.run-select option").count() == 20, "fresh context should show 20 snapshot runs"
+    assert "20 snapshot + 0 uploaded" in body, "run count line should read 20 snapshot + 0 uploaded"
     ok("Static chrome: online-edition badge, browser-edition footer, visible Import report + file input, "
-       "19 snapshot + 0 uploaded, no read-only copy")
+       "20 snapshot + 0 uploaded, no read-only copy")
 
     assert_default_winner_report(page, "Winner snapshot precomputed")
 
@@ -375,12 +375,12 @@ def desktop_flow(browser) -> None:
     assert "Imported" in notice_text and "1,101 closed trades saved in this browser" in notice_text, notice_text
     assert "Uploaded on this device" in page.locator("header").inner_text(), "uploaded label missing in header"
     options = page.locator("select.run-select option").count()
-    assert options == 20, options
+    assert options == 21, options
     count_line = page.locator("select.run-select + div").inner_text()
-    assert "19 snapshot + 1 uploaded" in count_line, count_line
+    assert "20 snapshot + 1 uploaded" in count_line, count_line
     assert "sample_mt5_report.html" in count_line, count_line
     ok(f"Header upload -> selected {uploaded_id} in {upload_elapsed:.1f}s; Overview shows 1,101 trades / "
-       "$870,322.98 / PF 4.29; success notice; 19 snapshot + 1 uploaded; header uploaded label")
+       "$870,322.98 / PF 4.29; success notice; 20 snapshot + 1 uploaded; header uploaded label")
 
     idb_rows = page.evaluate(IDB_STATS_JS)
     assert len(idb_rows) == 1, idb_rows
@@ -496,10 +496,10 @@ def desktop_flow(browser) -> None:
     msg_text = excel_msg.inner_text()
     assert "Imported" in msg_text and "saved on this device" in msg_text, msg_text
     assert page.locator("select.run-select").input_value() == uploaded_id, "Excel upload should select the imported run"
-    assert page.locator("select.run-select option").count() == 20, "re-importing the same file must not duplicate the run"
+    assert page.locator("select.run-select option").count() == 21, "re-importing the same file must not duplicate the run"
     idb_rows = page.evaluate(IDB_STATS_JS)
     assert len(idb_rows) == 1 and idb_rows[0]["id"] == uploaded_id, idb_rows
-    ok("Excel tab browser upload works in static mode: same helper, message shown, uploaded run selected, same id overwritten (still 1 stored run, 20 selector options)")
+    ok("Excel tab browser upload works in static mode: same helper, message shown, uploaded run selected, same id overwritten (still 1 stored run, 21 selector options)")
 
     # ------------------------------------------------------------------ Excel tab static: snapshot run via browser downloads
     page.select_option("select.run-select", WINNER)
@@ -532,13 +532,13 @@ def desktop_flow(browser) -> None:
         "() => document.querySelector('select.run-select')?.value.startsWith('web-') === true", timeout=90000)
     page.wait_for_function("() => document.querySelector('main')?.innerText.includes('$870,322.98') === true", timeout=60000)
     assert page.locator("select.run-select").input_value() == uploaded_id, "selected uploaded run lost after reload"
-    assert page.locator("select.run-select option").count() == 20
-    assert "19 snapshot + 1 uploaded" in page.locator("select.run-select + div").inner_text()
+    assert page.locator("select.run-select option").count() == 21
+    assert "20 snapshot + 1 uploaded" in page.locator("select.run-select + div").inner_text()
     assert page.evaluate("localStorage.getItem('piplens.run')") == uploaded_id
     assert "Uploaded on this device" in page.locator("header").inner_text()
     assert page.locator('[data-testid="import-notice"]').count() == 0, "success notice should not reappear after reload"
     ok(f"Reload in same browser context: uploaded run {uploaded_id} loads from IndexedDB again, still selected, "
-       "selector still 19 snapshot + 1 uploaded, localStorage remembers it")
+       "selector still 20 snapshot + 1 uploaded, localStorage remembers it")
 
     # ------------------------------------------------------------------ unsupported file -> readable error
     bad = OUT / "not_a_report.txt"
@@ -548,7 +548,7 @@ def desktop_flow(browser) -> None:
     alert.wait_for(state="visible", timeout=30000)
     alert_text = alert.inner_text()
     assert "Unsupported file type" in alert_text and "MT5 Strategy Tester report" in alert_text, alert_text
-    assert page.locator("select.run-select option").count() == 20, "failed import must not add a run"
+    assert page.locator("select.run-select option").count() == 21, "failed import must not add a run"
     assert page.locator("select.run-select").input_value() == uploaded_id, "failed import must not change selection"
     page.get_by_role("button", name="Dismiss error", exact=True).click()
     assert page.locator('[data-testid="app-error"]').count() == 0, "error alert did not dismiss"
@@ -602,7 +602,7 @@ def mobile_flow(browser) -> None:
     assert "online edition" in pill and "saved on this device" in pill, pill
     assert page.get_by_role("button", name="Import report", exact=True).is_visible(), "Import report not visible on mobile"
     assert page.locator('input[data-testid="import-file"]').count() == 1
-    assert "19 snapshot + 0 uploaded" in page.locator("body").inner_text()
+    assert "20 snapshot + 0 uploaded" in page.locator("body").inner_text()
     box = assert_no_overflow(page, "mobile overview")
     page.screenshot(path=str(OUT / "mobile_overview.png"), full_page=False, animations="disabled")
     ok(f"Mobile 390px Overview: Import report visible, online badge, no horizontal overflow {box}")

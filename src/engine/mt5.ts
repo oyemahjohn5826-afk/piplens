@@ -589,6 +589,24 @@ function tradeDict(f: TradeFields): Trade {
   }
 }
 
+function entryStrategyTag(comment: unknown): string | null {
+  const text = String(comment ?? '').trim()
+  if (!text) return null
+  const head = text.split('|', 1)[0].trim()
+  if (/^SONIC [BS][1-5]$/.test(head) || /^GR-[A-Z0-9]+$/.test(head)) return head
+  return null
+}
+
+function applyEntryStrategyTag(t: Trade, entryComment: unknown): void {
+  const tag = entryStrategyTag(entryComment)
+  if (!tag) return
+  t.entry_comment = String(entryComment ?? '').trim()
+  t.exit_comment = t.comment
+  t.strategy = tag
+  t.model = tag
+  t.comment = tag
+}
+
 const orderStop = (orders: Map<string, NormalizedOrder>, ticket: string, k: 'sl' | 'tp'): number | null => {
   const o = orders.get(ticket)
   const v = o ? o[k] : null
@@ -609,6 +627,7 @@ function appendTradeSingle(trades: Trade[], inn: NormalizedDeal, out: Normalized
     netProfit: profit + comm + swap, balanceAfter: out.balance, comment: out.comment,
   })
   t.model = /TN\s+([A-Za-z0-9_]+)/.exec(String(inn.comment || ''))?.[1] ?? null
+  applyEntryStrategyTag(t, inn.comment)
   trades.push(t)
 }
 
@@ -634,6 +653,7 @@ function appendTradeFromGroups(trades: Trade[], insIn: NormalizedDeal[], outsIn:
     netProfit: profit + comm + swap, balanceAfter: last.balance, comment: last.comment,
   })
   t.model = /TN\s+([A-Za-z0-9_]+)/.exec(String(ins[0].comment || ''))?.[1] ?? null
+  applyEntryStrategyTag(t, ins[0].comment)
   trades.push(t)
 }
 
