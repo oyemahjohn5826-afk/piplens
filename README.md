@@ -29,9 +29,10 @@ this account requires a public repository. The app is hosted on GitHub Pages.
   Reports are parsed in your browser and never uploaded to a server or the public repo.
   Uploads are not synced across devices or browsers, and clearing site data loses them.
   Vetting form inputs and re-run results are kept in memory for the open tab only — they reset on
-  reload — except an attached proof manifest (`piplens.proof.<runId>`) and attached
-  bar-history benchmark evidence (`piplens.barproof.<runId>`), which are saved per run in
-  localStorage so the evidence panels and their derived gates return on reload.
+  reload — except an attached proof manifest (`piplens.proof.<runId>`), bar-history benchmark
+  evidence (`piplens.barproof.<runId>`), altered-history replay evidence
+  (`piplens.alteredproof.<runId>`) and late-fill replay evidence (`piplens.latefillproof.<runId>`),
+  which are saved per run in localStorage so the evidence panels and their derived gates return on reload.
   Only the uploaded report payload itself is persisted in IndexedDB. Exports are built on demand.
 - **Real-execution proof in Vetting (browser and local):** use **Attach proof manifest (.json)** to
   load the `manifest.json` produced by the MT5 proof worker for the selected run. Attaching is
@@ -46,10 +47,11 @@ this account requires a public repository. The app is hosted on GitHub Pages.
   `profitable_pct >= required_profitable_pct`; enough valid runs below the threshold or any failed
   run is a fail; pending/short evidence stays NEED DATA. The worker `gate_status` is
   execution-integrity only and is never used as the trading gate. A proof window that differs from
-  the run's report period is always labelled. Other gates stay report-only; a historical holdout is
-  not certified untouched unless executed and marked `attested_untouched` (a user assertion, not a
-  1:1 guarantee). Unit check: `node --test tests/proof_model.test.mjs`. Static browser QA:
-  `python tests/qa_proof_ui.py` (after the static build above).
+  the run's report period is always labelled. This manifest changes parameter_grid only — other
+  gates stay report-only unless their own bar, altered-history or late-fill evidence is attached;
+  a historical holdout is not certified untouched unless executed and marked `attested_untouched`
+  (a user assertion, not a 1:1 guarantee). Unit check: `node --test tests/proof_model.test.mjs`.
+  Static browser QA: `python tests/qa_proof_ui.py` (after the static build above).
 - **Bar-history random-entry benchmark in Vetting (browser and local):** use **Attach bar benchmark
   (.json)** to load the `bar_evidence.json` produced by the Python bar benchmark
   (`proof/bar_tests.py`) from real M1 bars. The file is validated in the page: exact schema
@@ -75,6 +77,56 @@ this account requires a public repository. The app is hosted on GitHub Pages.
   simulation, altered-history test, late-fill simulation or forward validation**. Unit check:
   `node --test tests/bar_proof_model.test.mjs`. Static QA: `python tests/qa_bar_proof_ui.py`
   (after the static build above).
+- **Altered-history replay evidence in Vetting (browser and local):** use **Attach altered-history
+  evidence (.json)** to load `altered_evidence.json` from `proof/altered_history.py` (schema
+  `piplens.proof.altered_history/1`; the real file is ~56 KB with 100 synthetic altered M1 paths
+  for the HYDRA HF week; 2 MB cap). The page strictly validates the exact schema, finite numbers,
+  a complete ordered `path_results` list of `paths` rows, and recomputes from the path nets:
+  `profitable_count`, `profitable_pct`, worst/median/best net, and the pass rule
+  (`profitable_pct >= required_profitable_pct`; 100% here). An edited count, a lied `pass` flag,
+  a non-finite number or a truncated path list is rejected inline and writes nothing. Local
+  bar-dir paths are never carried into the normalised model or rendered. Evidence is stored per run
+  in `piplens.alteredproof.<runId>`; **Remove altered evidence** clears it. The card shows window,
+  seed, paths, profitable count/%, required threshold, PASS/FAIL, worst/median/best net, base
+  metrics when present, method summary and the evidence's scope limitations. For the **noise**
+  gate only, it replaces the "Price-shock histories" report-only proxy: status follows the evidence
+  (`pass` iff it passed, else `fail`), title becomes "Altered-history replay", with real summary
+  (e.g. `93/100 altered M1 histories profitable (93.00%); required 100% → FAIL; worst −$129.61.`),
+  metrics, method/limitation and an "Altered-history evidence applied" chip; while attached it
+  also replaces the "No bar/tick replay" caveat and the worst-noise headline ("Worst altered-history
+  net"). Limitations stay explicit: synthetic replay on altered M1 history with higher-timeframe
+  pivot bars unchanged, parity-tested HYDRA engine, one week / one preset / one alteration model —
+  **not out-of-sample and not full tick replay**. With no altered evidence the original noise gate,
+  caveat and headline are unchanged. Unit/QA: included in
+  `node --test tests/altered_late_proof_model.test.mjs` and `python tests/qa_full_proof_ui.py`.
+- **Late-fill replay evidence in Vetting (browser and local):** use **Attach late-fill evidence
+  (.json)** to load `late_fill_evidence.json` from `proof/late_fill.py` (schema
+  `piplens.proof.late_fill/1`; the real file is ~14 KB for delays 1–3; 500 KB cap). Validation
+  requires delays 1, 2 and 3, finite values, one row per delay, `per_delay` identical to `results`,
+  the MT5 oracle base reference matched (95 trades, net +$69.37, PF 1.32, 49.47% win, final
+  $569.37, 0 open), consistent order-accounting counters (`filled_orders = trades + open_positions`;
+  `pending_orders_placed = filled + missed + canceled + unfilled`; gap + trigger fills = filled;
+  net = gross profit + gross loss) and a pass flag consistent with the criteria (base matched AND
+  every delayed net > 0). Evidence is stored per run in `piplens.latefillproof.<runId>`;
+  **Remove late-fill evidence** clears it. The card shows window, delays, the delays table
+  (trades, net, PF, win rate, max drawdown, gap fills, trigger-price fills), an order-accounting
+  counters table, the matched base reference, PASS/FAIL, method and the evidence's limitations.
+  For the **delay** gate only, it replaces the adverse-cost proxy with title "Late-fill replay",
+  the real evidence rows (delay 1/2/3 = 96 trades / +$43.42 / PF 1.19; 95 / +$46.02 / PF 1.22;
+  91 / +$41.47 / PF 1.18; base 95 / +$69.37 / PF 1.32; PASS) and an explicit limitation: entry fills
+  are delayed 1–3 M1 bars only; exits/cancels are NOT delayed; it is an M1 OHLC bar model with
+  deterministic N-bar eligibility, no order queue, partial fills or live-broker simulation, one
+  week / one HF engine slice — not out-of-sample. While attached it also replaces the "Late-fill is
+  a proxy" caveat. With no late-fill evidence the original delay gate and caveat are unchanged.
+- **All four evidence files compose:** proof manifest, bar benchmark, altered-history and late-fill
+  may be attached simultaneously. The rendered chain is base report → proof (`parameter_grid`) →
+  bar evidence (`random`) → altered-history (`noise`) → late-fill (`delay`); each step replaces only
+  its own gate, then the passed/failed/insufficient counts and verdict are recomputed from the final
+  seven rendered gates. The "What this does not prove" list is built from keyed caveats, so attached
+  evidence replaces only its own bullet; "Retrospective holdout" and "No live approval" always remain
+  (forward validation is still not attached). With all four real HYDRA files attached the rendered
+  verdict is **REJECT** with 6 pass / 1 fail / 0 need-data: noise/altered-history is the one FAIL
+  (93/100, worst −$129.61), and baseline, holdout, Monte Carlo, random, delay and parameter_grid pass.
 - **The built-in snapshot is still static:** the 20 stored runs and their precomputed default
   vetting reports/exports under `public/static/` are generated at build time. Uploaded runs
   are layered on top in the selector (e.g. `20 snapshot + 1 uploaded`). The snapshot is frozen

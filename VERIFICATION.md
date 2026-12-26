@@ -675,3 +675,236 @@ Everything below ran locally on the built `dist` only.
 - Not run: local API mode browser QA or a full Python vetting-engine test suite (server/engine
   untouched; the existing Python proof suite's 48 tests were rerun and pass). Static Chromium QA is
   the primary coverage.
+
+## Full proof UI — altered-history + late-fill replay evidence (v0.3.0, 2026-12-26, Vision) — verified
+
+Adds two more real-evidence attachment panels to Vetting so the `noise` and `delay` gates can be
+driven by attached evidence, with honest caveats and combined operation alongside the existing
+proof manifest (`parameter_grid`) and bar benchmark (`random`).
+
+- `src/proofModel.ts` (appended; existing proof/bar functions untouched):
+  - **Altered history:** `ALTERED_HISTORY_SCHEMA = 'piplens.proof.altered_history/1'`,
+    `MAX_ALTERED_PROOF_CHARS = 2_000_000`, `parseAlteredHistory`, `deriveAlteredGate`,
+    `applyAlteredGate`, `alteredProofStorageKey` / `loadStoredAlteredProof` /
+    `storeAlteredProofText` / `removeStoredAlteredProof` under `piplens.alteredproof.<runId>`.
+  - **Late fill:** `LATE_FILL_SCHEMA = 'piplens.proof.late_fill/1'`,
+    `MAX_LATE_FILL_PROOF_CHARS = 500_000`, `parseLateFillEvidence`, `deriveLateFillGate`,
+    `applyLateFillGate`, `lateFillProofStorageKey` / `loadStoredLateFillProof` /
+    `storeLateFillProofText` / `removeStoredLateFillProof` under
+    `piplens.latefillproof.<runId>`.
+  - **Keyed caveats:** `deriveVettingCaveats({ barGate, alteredGate, lateFillGate })` returns the
+    5-item list with ids/testIds in a fixed order; attached evidence swaps only its own bullet.
+    The original wording for the five caveats is reproduced exactly when nothing is attached.
+- `src/components/AlteredHistoryEvidence.tsx` (new): **Altered-history replay** panel with
+  **Attach altered-history evidence (.json)**, **Remove altered evidence**, inline `role="alert"`
+  errors, window/seed/paths/engine facts, six stat tiles (profitable histories, profitable %,
+  required %, worst/median/best net), base metrics when present, method summary, all evidence
+  scope limitations, and a linear "what this evidence is" paragraph that says synthetic replay,
+  not OOS, only M1 altered and higher-TF pivots original. Local bar-dir/absolute paths are never
+  part of the normalised model or the rendered panel.
+- `src/components/LateFillEvidence.tsx` (new): **Late-fill replay** panel with **Attach late-fill
+  evidence (.json)**, **Remove late-fill evidence**, inline alerts, PASS/FAIL, window, delays,
+  engine, matched base reference, base (0 delay) metrics line, the delays table (delay, trades,
+  net, PF, win rate, max DD, gap fills, trigger-price fills), the order-accounting counters table
+  (pending placed, filled, missed before eligible, canceled after eligible, unfilled at end,
+  rejected at placement, triggered while ineligible), limitation block, method and all evidence
+  limitations.
+- `src/components/Vetting.tsx`: per-run state + loading of both new stored evidences; both panels
+  rendered once each after the proof and bar panels (keys per run); chain `report →
+  applyProofGate(parameter_grid) → applyBarGate(random) → applyAlteredGate(noise) →
+  applyLateFillGate(delay)`; chips `Altered-history evidence applied` / `Late-fill replay applied`
+  on the two gates; `GateExtra` renders a compact real-row delay table for `late_fill_mode` and a
+  scope note for `altered_proof_mode`; `noise`/`delay` headline uses the altered evidence worst net
+  when attached ("Worst altered-history net"); caveats are now rendered from `deriveVettingCaveats`
+  instead of inline string replacements. No CSS added (reuses `proof-facts`, `proof-stats`,
+  `vet-mini-table-wrap` with horizontal scroll); `noise`/`delay` legacy gate cards are unchanged
+  when their evidence is not attached.
+- `tests/altered_late_proof_model.test.mjs` (new, `node --test`): **12 tests** — real altered and
+  late evidence parse (real numbers, no local path leaks, base metrics/reference/counters);
+  tamper rejection (wrong schema, malformed JSON, non-object, non-finite `1e999`, wrong
+  `profitable_count`/`profitable_pct`/worst/median/best, lied pass flags both directions, bad
+  required %, truncated/out-of-order path list, string net); late tamper rejection (missing delay
+  2, truncated result list, wrong pass/criteria flags, bad `delays_all_net_positive` /
+  `per_delay_net_positive`, non-finite net, filled/pending/gap counter mismatches, base-row /
+  oracle-expected / diffs tampering, `per_delay` divergence); size caps; pass/fail branch
+  derivations; gate overrides touching only their gate; the full chain on the four real HYDRA
+  files (statuses 6 pass / 1 fail, REJECT); per-run storage round-trip/isolation/corrupt/quota
+  errors; and keyed caveat composition (all evidence on, without altered, without late, none).
+- `tests/qa_full_proof_ui.py` (new): dist-only static Playwright QA at `/piplens/` covering
+  attach altered only → attach late → attach proof → attach bar, all combined assertions, mobile
+  390, reload, run switch away/back, removing each of the four evidence items individually (and
+  re-attaching), malformed/tampered inline errors, network and console/page errors.
+  Log `qa_full_proof_ui.log`; screenshots `screenshots/full_proof_ui_altered.png`,
+  `full_proof_ui_latefill.png`, `full_proof_ui_noise_gate.png`, `full_proof_ui_delay_gate.png`,
+  `full_proof_ui_top.png`, `full_proof_ui_mobile.png`.
+- `README.md`: browser-edition persistence keys updated; added altered-history, late-fill and
+  all-four-compose descriptions (real values, validation, gate overrides, caveats, limitations,
+  chain order).
+- Backups of every changed existing file: `README.md`, `VERIFICATION.md`, `src/proofModel.ts`,
+  `src/components/Vetting.tsx` under `backups/v0.3.0-pre-proof-ui2/`. No new dependencies; no
+  changes to `proof/` modules, server/API, `public/static/`, or git. Root owns push/deploy.
+
+### Validation and gate logic (attached evidence)
+
+- **Altered history** (`piplens.proof.altered_history/1`): exact schema; every number in the JSON
+  must be finite (`1e999` becomes Infinity after `JSON.parse` and is rejected); window dates valid;
+  seed integer; `paths >= 1` (max 5,000 rows) equals `path_results.length`; each row's `path` is
+  its index (complete + ordered); each `net_profit` finite; from the path nets recompute
+  `profitable_count` (net > 0), `profitable_pct` (`100*profitable/paths`, compared within 0.011),
+  `worst_net`/`median_net`/`best_net` (within 0.011) and `pass = raw_pct >= required_profitable_pct`
+  (required 0 < x <= 100). Stated `pass` must match or is rejected as inconsistent. `alteration.method`
+  and `description` must be non-empty; `scope` must be a non-empty string list; timeframes default
+  to M1 / M15,H1,H4,D1 when `bars.*_timeframes` are absent. No absolute/bar-dir path fields are
+  copied into the normalised model (only engine version/sha, method text, timeframes, numbers).
+- **Late fill** (`piplens.proof.late_fill/1`): exact schema; all numbers finite; unique positive
+  `delays` that must include 1, 2 and 3; `results` has one row per delay in delay order with
+  `delay_bars` matching; required row fields are finite; integer counters are whole ≥ 0;
+  `filled_orders == trades + open_positions`; `pending_orders_placed == filled_orders +
+  missed_before_eligible + canceled_after_eligible_unfilled + unfilled_at_end`;
+  `gap_through_fills + trigger_price_fills == filled_orders`; `net_profit ≈ gross_profit +
+  gross_loss`; `base.delay_bars == 0` and base metrics present; `per_delay` keys match delays and
+  each row equals `results`; `criteria.delays_all_net_positive` and
+  `criteria.per_delay_net_positive` must agree with the rows; base reference must be the MT5
+  oracle (95 trades, net 69.37, gross 286.77/−217.4, PF 1.32, win 49.47%, final 569.37, 0 open)
+  with `actual` equal to the base row, `diffs` equal to the computed difference list and `ok`
+  consistent; `criteria.base_reference` must equal the top-level one; top-level `pass` and
+  `criteria.pass` must equal `base_reference.ok && all delayed nets > 0`. `methods`, `limitations`,
+  `latency_model` required text fields are validated. The fixed oracle is the same constant used
+  by `proof/late_fill.py`.
+- **Gates:** `applyAlteredGate` replaces only `id === 'noise'` with status `pass`/`fail` from the
+  evidence (never `insufficient`), title `Altered-history replay`, summary (real:
+  `93/100 altered M1 histories profitable (93.00%); required 100% → FAIL; worst −$129.61.`),
+  7 metrics (profitable histories 93/100, profitable % 93.00%, required 100.00%, worst −$129.61,
+  median +$145.49, best +$922.23, paths 100), limitation (parity-tested HYDRA engine, only M1
+  altered, M15/H1/H4/D1 original, one week, one preset/engine slice, one alteration model, not
+  out-of-sample), method and caveat. `applyLateFillGate` replaces only `id === 'delay'` with
+  status from evidence, title `Late-fill replay`, summary listing each delay's actual net/PF plus
+  base reference, 9 metrics (base net/PF, delay 1/2/3 nets/PFs, profitable horizons 3/3), rows
+  derived from real evidence (bars/net/profitable + all raw counters) and a limitation covering
+  entry-fills-only, exits/cancels not delayed, M1 OHLC deterministic N-bar model, no order queue /
+  partial fills / live broker, one week/one HF slice, not OOS. Both re-count `pass/fail/
+  insufficient` from the seven rendered gates and set verdict (`REJECT` if any fail, else
+  `HOLD` if any insufficient, else `ADVANCE`); input reports are not mutated and other gates are
+  untouched. Real chain from HYDRA's base `4 pass / 1 fail (delay) / 2 insufficient`:
+  altered only `4/2/1`; + late `5/1/1`; + proof `6/1/0 REJECT`; + bar stays `6/1/0 REJECT`.
+  Removing altered (others attached) → `6/0/1 HOLD`; removing late → `5/2/0 REJECT`; removing
+  proof → `5/1/1 REJECT`; removing bar → statuses stay `6/1/0 REJECT` (random pass either way,
+  card/caveat/headline/chart revert). Baseline, holdout and Monte Carlo gate cards are
+  outerHTML-identical to the pre-attach state in the combined QA.
+- **Caveats:** `deriveVettingCaveats` order/ids when all four attached:
+  `caveat-retrospective-holdout` (always), `altered-history-caveat`, `bar-random-caveat`,
+  `late-fill-caveat`, `caveat-no-live-approval` (always). Altered title `Altered M1 history replay
+  FAIL:` / text `93/100 altered M1 histories profitable (93.00%); required 100% → FAIL; worst
+  −$129.61. Only M1 was altered and higher-timeframe pivot bars stayed original — this is not
+  full tick replay; synthetic replay, not out-of-sample.` Late title `Late-fill replay PASS:` /
+  text `net +$43.42 / +$46.02 / +$41.47 and PF 1.19 / 1.22 / 1.18 at 1 / 2 / 3 bars; entry fills
+  delayed 1–3 M1 bars; exits/cancels were not delayed; no order queue/partial fills/live-broker
+  simulation; M1 OHLC bar model, not live broker.` Original bullets remain unchanged/un-replaced
+  when their evidence is absent; "Retrospective holdout" and "No live approval" always stay
+  (forward validation is not attached).
+
+### Real evidence snapshot (2026-12-26, local gitignored proof results)
+
+- Altered history: `proof/results/hydra-altered-history/altered_evidence.json` 56,009 bytes,
+  schema `piplens.proof.altered_history/1`; window 2025-05-01→2025-05-08; seed 20261226; 100
+  paths; 93 profitable (93.00%); required 100%; **pass false (FAIL)**; worst −129.61 / median
+  +145.49 / best +922.23; runtime 310.923 s; base (untouched) 95 trades, +$69.37, PF 1.32, win
+  49.47%, max DD $98.18; method day-anchored stationary block bootstrap of M1 log returns,
+  geometric mean block 30 bars, day-anchored opens; altered timeframes M1; original M15/H1/H4/D1;
+  4 scope lines. Scope/method of `proof/altered_history.py` and its README were read; no proof
+  module changed.
+- Late fill: `proof/results/hydra-late-fill/late_fill_evidence.json` 13,683 bytes, schema
+  `piplens.proof.late_fill/1`; delays 1/2/3; **pass true**; results:
+  | delay | trades | net | PF | win% | max DD $ (%) | gap/trigger fills |
+  |---:|---:|---:|---:|---:|---:|---:|
+  | 1 | 96 | +43.42 | 1.19 | 47.92 | 104.80 (17.45) | 12 / 84 |
+  | 2 | 95 | +46.02 | 1.22 | 49.47 | 82.64 (14.13) | 9 / 86 |
+  | 3 | 91 | +41.47 | 1.18 | 53.85 | 106.74 (17.36) | 7 / 84 |
+  base 0 delay: 95 trades, +69.37, PF 1.32, win 49.47%, max DD $98.18 (16.00%), final $569.37,
+  0 open; `base_reference.ok` true. Counters (delay 1/2/3): pending placed 213/212/208; filled
+  96/95/91; missed before eligible 0/0/0; canceled after eligible 97/97/97; unfilled at end
+  20/20/20; rejected at placement 1363/1364/1364; triggered while ineligible 4/11/16. Runtime
+  18.365 s. `proof/late_fill.py` (validate_evidence/evaluate_gate) and its README were read; no
+  proof module changed.
+- Proof manifest (unchanged real file): 49/49 valid & profitable, window 2025-05-01→2025-05-08
+  (differs from HYDRA report period 2023-11-01→2026-12-01, warning shown). Bar benchmark
+  (unchanged real file): actual normalized total 0.9824, p95 −0.5927, percentile 100.0, pass.
+  HYDRA base report statuses before attachments: baseline pass, holdout pass, noise
+  insufficient, random pass, delay fail, monte_carlo pass, parameter_grid insufficient (4 pass /
+  1 fail / 2 need-data, REJECT).
+
+### Checks run (fresh evidence)
+
+- `npm run types` → exit 0 (no diagnostics); log `types_proof_ui2.log`.
+- `node --test tests/proof_model.test.mjs tests/bar_proof_model.test.mjs
+  tests/altered_late_proof_model.test.mjs` → **41 tests, 41 pass, 0 fail** (Node v26.13.1;
+  17 existing proof + 12 existing bar + **12 new**), log `unit_proof_ui2.log`.
+- Static build (PowerShell env `VITE_STATIC=1`, `VITE_BASE=./`, `TEMP=TMP=.tmp`):
+  `npm run build:pages` → exit 0, 2214 modules transformed, built in 17.22 s, relative-base dist
+  `./assets/index-C52Pn00p.js` 1,269.83 kB (gzip 347.31 kB), `./assets/index-B38zs-fx.css` 49.66
+  kB; log `build_static_proof_ui2.log`.
+- `python tests/qa_full_proof_ui.py` (dist-only server at `/piplens/`, Chrome headless) → exit 0,
+  **17 PASS checks**, `QA_FULL_PROOF_RESULT {"passed": 17, "requests": 16, ...}`, log
+  `qa_full_proof_ui.log`. Observed: pre-attach 4 panels / 0 summaries / 5 original caveats; after
+  altered only noise FAIL card & gate, other 6 gate outerHTML identical, counts 4/2/1/7; after
+  late (altered kept) delay PASS card/table/gate, other 6 identical, counts 5/1/1/7; after proof
+  parameter_grid 49/49 PASS + window warnings, counts 6/1/0/7; after bar random PASS (bar
+  actual/p95 text), all four attached counts **6 pass / 1 fail / 0 need-data / 7 = REJECT**,
+  baseline/holdout/MC outerHTML identical to pre-attach, caveats replaced for altered/bar/late
+  while holdout + no-live-approval remain, 4 localStorage schema keys. Mobile 390×844 with all
+  four attached: scrollWidth 390 == innerWidth 390 == body 390. Reload and switch away/back
+  restore the same gate outerHTML/caveats/headline. Removed each of altered, late, proof, bar
+  individually and re-attached: only that gate/caveat/headline/key changed, counts tracked
+  (remove altered 6/0/1 HOLD; remove late 5/2/0 REJECT; remove proof 5/1/1 REJECT; remove bar
+  statuses stay 6/1/0 REJECT). Malformed JSON, tampered altered `pass=true`, and late evidence
+  missing delay 2 each showed an inline `role="alert"` and left existing evidence, gates, verdict
+  and stored JSON unchanged; re-attaching real files cleared the alerts. 16 requests all GET to
+  `127.0.0.1:<port>/piplens/`, zero `/api/`, no external hosts, no console/page errors.
+- `python tests/qa_proof_ui.py` (existing proof-manifest regression on the same static dist) →
+  exit 0, **15 PASS checks**, 25 static requests, log `qa_proof_ui.log`. All previous behaviour
+  including synthetic pass/fail branches and browser re-run still passes.
+- `python tests/qa_bar_proof_ui.py` (existing bar benchmark regression on the same static dist) →
+  exit 0, **13 PASS checks**, 22 static requests, log `qa_bar_proof_ui.log`. Both-attached state,
+  mismatch, remove-independence and malformed rejection still pass.
+- Final normal local build (after QA), with `TEMP=TMP=.tmp` set:
+  `npm run build` → exit 0, 2214 modules, built in 14.71 s; root-base `dist/index.html` →
+  `/assets/index-dXV59ppN.js` (1,262.20 kB, gzip 344.89 kB), `/assets/index-B38zs-fx.css` 49.66
+  kB; log `build_final_proof_ui2.log`. **Note:** a first attempt at this normal build with the
+  inherited system `TEMP` failed during esbuild temp-file cleanup (`remove …esbuild-…: Access is
+  denied`, exit 1); rerunning the same command with `TEMP=TMP=.tmp` succeeded. `dist` is now the
+  normal local build — root must rebuild the static edition (`VITE_STATIC=1 VITE_BASE=./` with
+  local TEMP/TMP) before publishing/deploying. Nothing here claims a push, deploy or changed
+  public URL.
+
+### Known limits / notes
+
+- Browser validation only proves the attached file is internally consistent and follows the
+  documented gate rule. It cannot detect a consistently forged file or prove the Python replay
+  actually ran; there is no cryptographic binding to the selected run, no signature check, and
+  attaching same-schema evidence from another run is not detected. `altered_history` evidence
+  uses its own `required_profitable_pct`; the run's `report.config` thresholds are not re-applied
+  to it. The late-fill validator pins the fixed HYDRA MT5 oracle base (as
+  `proof/late_fill.py:validate_evidence` does) and requires delays 1, 2, 3, so evidence from a
+  different preset/window/engine would be rejected as inconsistent.
+- Unlike proof/bar evidence, no run-window-mismatch warning is shown for altered-history or
+  late-fill; their evidence window is displayed in the card facts, panel summary, gate subtitle
+  and limitation (real window 2025-05-01→2025-05-08 vs the HYDRA report period). The evidence's
+  own limitations state one-week / one-preset / one-engine-slice scope.
+- The browser does not replay altered histories or late fills; it only validates and displays
+  the attached Python-produced evidence. Proof modules, `server.py`, `public/static/` and the
+  replay engines were not modified. No local API-mode browser QA was run this round (static
+  Chromium QA is the primary coverage; existing API/server code untouched).
+- Both new evidence files are stored as the validated raw JSON in localStorage per origin,
+  profile and run id (`piplens.alteredproof.<runId>`, `piplens.latefillproof.<runId>`); the raw
+  JSON still contains original path strings but only the normalised safe model (no
+  `bars.dir`/absolute paths) is rendered. Caps: 2,000,000 chars altered (real 56,009 chars),
+  500,000 chars late-fill (real 13,683 chars). Quota/unavailable storage shows inline alerts and
+  attaches nothing. Storage is not synced across devices/browsers.
+- `delay` evidence PASS does not mean late fills are harmless: every delayed net (+43.42/+46.02/
+  +41.47) is below base (+69.37) and PF falls (1.19/1.22/1.18 vs 1.32); this is a bar-level
+  entry-fill latency replay with deterministic N-bar eligibility, not live-broker execution.
+  Altered-history FAIL (93/100 vs required 100%) is not OOS evidence and does not imply anything
+  about untouched future bars. No caveat claims full bar/tick replay is solved.
+- All four attached on HYDRA still yields **REJECT** (noise/altered-history fails). The closing
+  "No live approval" caveat and forward-test requirement remain because forward validation is
+  not attached this round.

@@ -1122,3 +1122,938 @@ export function removeStoredBarProof(runId: string, storage?: ProofStorage): voi
     throw new Error(`Could not remove the stored bar benchmark evidence: ${errorText(error)}`)
   }
 }
+
+// ---------------------------------------------------------------------------
+// Altered-history replay evidence (proof/altered_history.py). Untrusted JSON:
+// schema, finite numbers, complete ordered path list, recomputed counts/stats/pass.
+// ---------------------------------------------------------------------------
+export const ALTERED_HISTORY_SCHEMA = 'piplens.proof.altered_history/1'
+// The real evidence is ~56 KB for 100 paths. 2 MB leaves room for larger path budgets
+// while bounding one attached file / localStorage entry.
+export const MAX_ALTERED_PROOF_CHARS = 2_000_000
+const MAX_ALTERED_PATHS = 5000
+
+export type AlteredPathRow = {
+  path: number
+  trades: number | null
+  net_profit: number
+  profit_factor: number | null
+  win_rate_pct: number | null
+  max_drawdown: number | null
+}
+export type AlteredBaseMetrics = {
+  trades: number | null
+  net_profit: number | null
+  profit_factor: number | null
+  win_rate_pct: number | null
+  max_drawdown: number | null
+}
+export type AlteredHistoryEvidence = {
+  schema: string
+  window: { from_date: string; to_date: string }
+  generated_utc: string
+  seed: number | null
+  runtime_seconds: number | null
+  engine_version: string
+  engine_sha256: string
+  paths: number
+  profitable_count: number
+  profitable_pct: number
+  required_profitable_pct: number
+  pass: boolean
+  worst_net: number
+  median_net: number
+  best_net: number
+  base: AlteredBaseMetrics | null
+  alteration: {
+    method: string
+    description: string
+    block_mean_bars: number | null
+    altered_timeframes: string[]
+    unaltered_timeframes: string[]
+  }
+  scope: string[]
+  pathResults: AlteredPathRow[]
+}
+export type AlteredGateView = {
+  status: 'pass' | 'fail'
+  title: string
+  subtitle: string
+  summary: string
+  limitation: string
+  method: string
+  caveat: string
+  metrics: ProofGateMetric[]
+  paths: number
+  profitable: number
+  profitablePct: number
+  requiredPct: number
+  worstNet: number
+  medianNet: number
+  bestNet: number
+  pass: boolean
+}
+
+function replayRecord(value: unknown, what: string, label: string): Record<string, unknown> {
+  if (!isRecord(value)) throw new Error(`${what} is missing its ${label} object.`)
+  return value
+}
+function replayNumber(value: unknown, what: string, label: string): number {
+  const n = finite(value)
+  if (n === null) throw new Error(`${what} ${label} must be a finite number.`)
+  return n
+}
+function replayOptionalNumber(value: unknown, what: string, label: string): number | null {
+  if (value === null || value === undefined) return null
+  return replayNumber(value, what, label)
+}
+function replayInteger(value: unknown, what: string, label: string, min = 0): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min) {
+    throw new Error(`${what} ${label} must be a whole number ≥ ${min}.`)
+  }
+  return value
+}
+function replayOptionalInteger(value: unknown, what: string, label: string, min = 0): number | null {
+  if (value === null || value === undefined) return null
+  return replayInteger(value, what, label, min)
+}
+function replayText(value: unknown, what: string, label: string, max: number): string {
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`${what} is missing its ${label} text.`)
+  return clip(value.trim(), max)
+}
+function replayStrings(value: unknown, what: string, label: string, maxItems = 50, maxChars = 900): string[] {
+  if (!Array.isArray(value) || value.length === 0) throw new Error(`${what} is missing its ${label} list.`)
+  if (value.length > maxItems) throw new Error(`${what} ${label} list is too long to read safely.`)
+  return value.map((item, index) => {
+    if (typeof item !== 'string' || !item.trim()) throw new Error(`${what} ${label}[${index}] must be non-empty text.`)
+    return clip(item.trim(), maxChars)
+  })
+}
+function replayDate(value: unknown, what: string, label: string): string {
+  const v = replayText(value, what, label, 10)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(v) || !Number.isFinite(Date.parse(`${v}T00:00:00Z`))) {
+    throw new Error(`${what} ${label} must be a YYYY-MM-DD date.`)
+  }
+  return v
+}
+function replayClose(a: number, b: number, tolerance = 0.011): boolean {
+  return Math.abs(a - b) <= tolerance
+}
+function replayNonFinite(value: unknown, what: string, path = ''): void {
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    throw new Error(`${what} contains a non-finite number${path ? ` at ${path}` : ''}.`)
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => replayNonFinite(item, what, `${path}[${index}]`))
+  } else if (isRecord(value)) {
+    for (const [key, item] of Object.entries(value)) replayNonFinite(item, what, path ? `${path}.${key}` : key)
+  }
+}
+function replayFixed(value: number, digits = 2): string {
+  return value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })
+}
+function replayMoney(value: number, digits = 2, sign = true): string {
+  const body = `$${replayFixed(Math.abs(value), digits)}`
+  if (value < 0) return `−${body}`
+  return (sign && value > 0 ? '+' : '') + body
+}
+function replayPercentText(value: number): string {
+  return `${replayFixed(value, 2)}%`
+}
+function replayRequiredText(value: number): string {
+  return Number.isInteger(value) ? String(value) : replayFixed(value, 2)
+}
+function replayPfText(value: number | null): string {
+  return value === null ? '—' : replayFixed(value, 2)
+}
+function replayWindow(raw: Record<string, unknown>, what: string) {
+  const windowRaw = replayRecord(raw.window, what, 'window')
+  const from_date = replayDate(windowRaw.from_date, what, 'window.from_date')
+  const to_date = replayDate(windowRaw.to_date, what, 'window.to_date')
+  if (!(from_date < to_date)) throw new Error(`${what} window.from_date must be earlier than window.to_date.`)
+  return { from_date, to_date }
+}
+function replaySchema(raw: Record<string, unknown>, expected: string, what: string, file: string): void {
+  if (raw.schema !== expected) {
+    const shown = typeof raw.schema === 'string' ? JSON.stringify(clip(raw.schema, 80)) : raw.schema === undefined ? '(missing)' : typeof raw.schema
+    throw new Error(`Unsupported ${what} schema ${shown}. Expected ${expected}. Use the ${file}.`)
+  }
+}
+function replayEngine(raw: Record<string, unknown>): { engine_version: string; engine_sha256: string } {
+  const engine = isRecord(raw.engine) ? raw.engine : {}
+  const version = typeof engine.version === 'string' ? clip(engine.version, 80) : ''
+  const sha = typeof engine.sha256 === 'string' ? clip(engine.sha256, 80) : ''
+  return { engine_version: version, engine_sha256: sha }
+}
+
+/**
+ * Parse + strictly validate altered_evidence.json from proof/altered_history.py. Throws a readable Error.
+ * Counts, worst/median/best and pass are recomputed from path_results, so an edited pass flag,
+ * summary count or truncated path list cannot attach. Local bar-dir paths are never carried.
+ */
+export function parseAlteredHistory(input: string): AlteredHistoryEvidence {
+  const what = 'Altered-history evidence'
+  if (typeof input !== 'string') throw new Error('Altered-history evidence must be JSON text.')
+  if (input.length > MAX_ALTERED_PROOF_CHARS) {
+    throw new Error(`Altered-history evidence file is too large (${Math.ceil(input.length / 1024)} KB). The limit is ${Math.round(MAX_ALTERED_PROOF_CHARS / 1024)} KB.`)
+  }
+  let raw: unknown
+  try {
+    raw = JSON.parse(input)
+  } catch {
+    throw new Error('This file is not valid JSON. Choose the altered_evidence.json produced by proof/altered_history.py.')
+  }
+  if (!isRecord(raw)) throw new Error('Altered-history evidence must be a JSON object produced by proof/altered_history.py.')
+  replaySchema(raw, ALTERED_HISTORY_SCHEMA, 'altered-history evidence', 'altered_evidence.json produced by proof/altered_history.py')
+  replayNonFinite(raw, what)
+
+  const window = replayWindow(raw, what)
+  const seed = replayOptionalInteger(raw.seed, what, 'seed', -Number.MAX_SAFE_INTEGER)
+  const paths = replayInteger(raw.paths, what, 'paths', 1)
+  if (paths > MAX_ALTERED_PATHS) throw new Error(`${what} has too many paths to read safely (limit ${MAX_ALTERED_PATHS}).`)
+  if (!Array.isArray(raw.path_results)) throw new Error(`${what} is missing its path_results list.`)
+  if (raw.path_results.length !== paths) {
+    throw new Error(`${what} paths (${paths}) does not match its path_results list (${raw.path_results.length}); the file may be truncated or edited.`)
+  }
+  const pathResults: AlteredPathRow[] = []
+  const nets: number[] = []
+  raw.path_results.forEach((item: unknown, index: number) => {
+    const row = replayRecord(item, what, `path_results[${index}]`)
+    const path = replayInteger(row.path, what, `path_results[${index}].path`, 0)
+    if (path !== index) throw new Error(`${what} path_results[${index}].path must be ${index} (paths must be complete and in order).`)
+    const net = replayNumber(row.net_profit, what, `path_results[${index}].net_profit`)
+    nets.push(net)
+    pathResults.push({
+      path,
+      net_profit: net,
+      trades: replayOptionalInteger(row.trades, what, `path_results[${index}].trades`),
+      profit_factor: replayOptionalNumber(row.profit_factor, what, `path_results[${index}].profit_factor`),
+      win_rate_pct: replayOptionalNumber(row.win_rate_pct, what, `path_results[${index}].win_rate_pct`),
+      max_drawdown: replayOptionalNumber(row.max_drawdown, what, `path_results[${index}].max_drawdown`),
+    })
+  })
+
+  const sortedNets = [...nets].sort((a, b) => a - b)
+  const middle = Math.floor(sortedNets.length / 2)
+  const median = sortedNets.length % 2 ? sortedNets[middle] : (sortedNets[middle - 1] + sortedNets[middle]) / 2
+  const profitable = nets.filter(n => n > 0).length
+  const rawPct = (100 * profitable) / nets.length
+  const statedCount = replayInteger(raw.profitable_count, what, 'profitable_count', 0)
+  if (statedCount !== profitable) {
+    throw new Error(`${what} profitable_count (${statedCount}) is inconsistent with path_results (${profitable} net-positive paths).`)
+  }
+  const statedPct = replayNumber(raw.profitable_pct, what, 'profitable_pct')
+  if (!replayClose(statedPct, rawPct)) {
+    throw new Error(`${what} profitable_pct (${replayFixed(statedPct, 2)}%) is inconsistent with path_results (${replayFixed(rawPct, 2)}%).`)
+  }
+  const required = replayNumber(raw.required_profitable_pct, what, 'required_profitable_pct')
+  if (!(required > 0 && required <= 100)) throw new Error(`${what} required_profitable_pct must be greater than 0 and at most 100.`)
+  if (typeof raw.pass !== 'boolean') throw new Error(`${what} pass must be true or false.`)
+  const expectedPass = rawPct >= required
+  if (raw.pass !== expectedPass) {
+    throw new Error(`${what} pass flag is inconsistent with profitable_pct (${replayFixed(rawPct, 2)}%) and required_profitable_pct (${replayRequiredText(required)}%).`)
+  }
+  const worst = replayNumber(raw.worst_net, what, 'worst_net')
+  if (!replayClose(worst, sortedNets[0])) throw new Error(`${what} worst_net is inconsistent with path_results.`)
+  const medianStated = replayNumber(raw.median_net, what, 'median_net')
+  if (!replayClose(medianStated, median)) throw new Error(`${what} median_net is inconsistent with path_results.`)
+  const best = replayNumber(raw.best_net, what, 'best_net')
+  if (!replayClose(best, sortedNets[sortedNets.length - 1])) throw new Error(`${what} best_net is inconsistent with path_results.`)
+
+  let base: AlteredBaseMetrics | null = null
+  if (raw.base_metrics !== undefined && raw.base_metrics !== null) {
+    const b = replayRecord(raw.base_metrics, what, 'base_metrics')
+    base = {
+      trades: replayOptionalInteger(b.trades, what, 'base_metrics.trades'),
+      net_profit: replayOptionalNumber(b.net_profit, what, 'base_metrics.net_profit'),
+      profit_factor: replayOptionalNumber(b.profit_factor, what, 'base_metrics.profit_factor'),
+      win_rate_pct: replayOptionalNumber(b.win_rate_pct, what, 'base_metrics.win_rate_pct'),
+      max_drawdown: replayOptionalNumber(b.max_drawdown, what, 'base_metrics.max_drawdown'),
+    }
+  }
+
+  const alterationRaw = replayRecord(raw.alteration, what, 'alteration')
+  const barsRaw = isRecord(raw.bars) ? raw.bars : null
+  const timeframes = (key: string, fallback: string[]): string[] => {
+    const value = barsRaw?.[key]
+    if (value === undefined) return fallback
+    if (!Array.isArray(value) || value.some(t => typeof t !== 'string' || !t.trim())) {
+      throw new Error(`${what} bars.${key} must be a list of timeframe names.`)
+    }
+    return value.map(t => clip(String(t).trim(), 12))
+  }
+  const alteration = {
+    method: replayText(alterationRaw.method, what, 'alteration.method', 300),
+    description: replayText(alterationRaw.description, what, 'alteration.description', 1200),
+    block_mean_bars: replayOptionalNumber(alterationRaw.block_mean_bars, what, 'alteration.block_mean_bars'),
+    altered_timeframes: timeframes('altered_timeframes', ['M1']),
+    unaltered_timeframes: timeframes('unaltered_timeframes', ['M15', 'H1', 'H4', 'D1']),
+  }
+  const scope = replayStrings(raw.scope, what, 'scope', 20)
+  const engine = replayEngine(raw)
+  const generatedUtc = typeof raw.generated_utc === 'string' ? clip(raw.generated_utc, 60) : ''
+  const runtime = replayOptionalNumber(raw.runtime_seconds, what, 'runtime_seconds')
+
+  return {
+    schema: ALTERED_HISTORY_SCHEMA,
+    window,
+    generated_utc: generatedUtc,
+    seed,
+    runtime_seconds: runtime,
+    ...engine,
+    paths,
+    profitable_count: profitable,
+    profitable_pct: statedPct,
+    required_profitable_pct: required,
+    pass: expectedPass,
+    worst_net: worst,
+    median_net: medianStated,
+    best_net: best,
+    base,
+    alteration,
+    scope,
+    pathResults,
+  }
+}
+
+/** The altered-history (noise gate) view derived from validated real evidence. Never claims full tick replay. */
+export function deriveAlteredGate(evidence: AlteredHistoryEvidence): AlteredGateView {
+  const status: 'pass' | 'fail' = evidence.pass ? 'pass' : 'fail'
+  const label = status === 'pass' ? 'PASS' : 'FAIL'
+  const windowLabel = `${evidence.window.from_date}→${evidence.window.to_date}`
+  const altered = evidence.alteration.altered_timeframes.join('/') || 'M1'
+  const unaltered = evidence.alteration.unaltered_timeframes.join('/') || 'M15/H1/H4/D1'
+  const pct = replayPercentText(evidence.profitable_pct)
+  const required = replayRequiredText(evidence.required_profitable_pct)
+  const summary = `${evidence.profitable_count}/${evidence.paths} altered M1 histories profitable (${pct}); required ${required}% → ${label}; worst ${replayMoney(evidence.worst_net)}.`
+  const limitation = (
+    'Synthetic altered-history replay, not out-of-sample or future data. Uses the parity-tested HYDRA engine with the same HF preset; ' +
+    `only ${altered} was altered and the supplied ${unaltered} pivot bars stayed original. ` +
+    `One week (${windowLabel}), one preset and engine slice, one alteration model; results are conditional on this window and alteration method. Not a fully rebuilt multi-timeframe market.`
+  )
+  const method = (
+    `From the attached altered-history evidence (${evidence.paths} paths, seed ${evidence.seed ?? '—'}). Method — ${evidence.alteration.method}. ${evidence.alteration.description} ` +
+    'Each path is replayed through the parity-tested proof.hydra_engine.run_backtest with the same HF preset and config. ' +
+    `Pass iff profitable_pct >= required_profitable_pct (net_profit > 0 per path); here ${pct} vs ${required}%.`
+  )
+  const caveat = (
+    `${evidence.profitable_count}/${evidence.paths} altered M1 histories profitable (${pct}); required ${required}% → ${label}; worst ${replayMoney(evidence.worst_net)}. ` +
+    'Only M1 was altered and higher-timeframe pivot bars stayed original — this is not full tick replay; synthetic replay, not out-of-sample.'
+  )
+  const metrics: ProofGateMetric[] = [
+    { label: 'Profitable histories', value: `${evidence.profitable_count} / ${evidence.paths}`, unit: 'histories', format: 'text' },
+    { label: 'Profitable %', value: evidence.profitable_pct, unit: '%', format: 'percent' },
+    { label: 'Required profitable %', value: evidence.required_profitable_pct, unit: '%', format: 'percent' },
+    { label: 'Worst net', value: replayMoney(evidence.worst_net), unit: 'USD', format: 'text' },
+    { label: 'Median net', value: replayMoney(evidence.median_net), unit: 'USD', format: 'text' },
+    { label: 'Best net', value: replayMoney(evidence.best_net), unit: 'USD', format: 'text' },
+    { label: 'Paths', value: evidence.paths, unit: 'paths', format: 'integer' },
+  ]
+  return {
+    status,
+    title: 'Altered-history replay',
+    subtitle: `Altered M1 history replay — ${windowLabel} · ${evidence.paths} paths · seed ${evidence.seed ?? '—'} · not full tick replay`,
+    summary, limitation, method, caveat, metrics,
+    paths: evidence.paths,
+    profitable: evidence.profitable_count,
+    profitablePct: evidence.profitable_pct,
+    requiredPct: evidence.required_profitable_pct,
+    worstNet: evidence.worst_net,
+    medianNet: evidence.median_net,
+    bestNet: evidence.best_net,
+    pass: evidence.pass,
+  }
+}
+
+/**
+ * Render-time override: replaces only the noise gate ("Price-shock histories") with the
+ * altered-history replay, recomputes verdict counts and returns a new report. Never mutates.
+ */
+export function applyAlteredGate<T extends {
+  gates: any[]
+  passed: number
+  failed: number
+  insufficient: number
+  verdict: string
+}>(report: T, evidence: AlteredHistoryEvidence): T {
+  if (!report || !Array.isArray(report.gates)) return report
+  const view = deriveAlteredGate(evidence)
+  let touched = false
+  const gates = report.gates.map(gate => {
+    if (!gate || gate.id !== 'noise') return gate
+    touched = true
+    return {
+      ...gate,
+      title: view.title,
+      status: view.status,
+      subtitle: view.subtitle,
+      summary: view.summary,
+      limitation: view.limitation,
+      method: view.method,
+      metrics: view.metrics,
+      base: undefined,
+      samples: evidence.pathResults.map(row => row.net_profit),
+      paths: view.paths,
+      worst: view.worstNet,
+      worst_net: view.worstNet,
+      median: view.medianNet,
+      profitable_count: view.profitable,
+      profitable_pct: view.profitablePct,
+      required_profitable_pct: view.requiredPct,
+      altered_proof_mode: true,
+    }
+  })
+  if (!touched) return report
+  const passed = gates.filter(g => g && g.status === 'pass').length
+  const failed = gates.filter(g => g && g.status === 'fail').length
+  const insufficient = gates.filter(g => g && g.status === 'insufficient').length
+  const verdict = failed > 0 ? 'REJECT' : insufficient > 0 ? 'HOLD' : 'ADVANCE'
+  return { ...report, gates, passed, failed, insufficient, verdict } as T
+}
+
+export function alteredProofStorageKey(runId: string): string {
+  return `piplens.alteredproof.${runId}`
+}
+
+/** Load this run's stored altered-history evidence. Invalid/corrupt storage is reported, never trusted. */
+export function loadStoredAlteredProof(
+  runId: string,
+  storage?: ProofStorage,
+): { evidence: AlteredHistoryEvidence | null; error: string } {
+  let raw: string | null
+  try {
+    raw = getStorage(storage).getItem(alteredProofStorageKey(runId))
+  } catch (error) {
+    return { evidence: null, error: `Stored altered-history evidence could not be read: ${errorText(error)}` }
+  }
+  if (!raw) return { evidence: null, error: '' }
+  try {
+    return { evidence: parseAlteredHistory(raw), error: '' }
+  } catch (error) {
+    return { evidence: null, error: `Stored altered-history evidence could not be loaded: ${errorText(error)}` }
+  }
+}
+
+/** Validate and persist altered-history evidence for one run. Throws on validation/quota failure. */
+export function storeAlteredProofText(runId: string, input: string, storage?: ProofStorage): void {
+  parseAlteredHistory(input)
+  try {
+    getStorage(storage).setItem(alteredProofStorageKey(runId), input)
+  } catch (error) {
+    throw new Error(`Could not save the altered-history evidence to this browser’s local storage (quota exceeded or storage unavailable): ${errorText(error)}`)
+  }
+}
+
+export function removeStoredAlteredProof(runId: string, storage?: ProofStorage): void {
+  try {
+    getStorage(storage).removeItem(alteredProofStorageKey(runId))
+  } catch (error) {
+    throw new Error(`Could not remove the stored altered-history evidence: ${errorText(error)}`)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Late-fill replay evidence (proof/late_fill.py). Untrusted JSON again: validate
+// the delay rows, gate criteria, order-accounting counters and oracle base reference.
+// ---------------------------------------------------------------------------
+export const LATE_FILL_SCHEMA = 'piplens.proof.late_fill/1'
+// The real evidence is ~14 KB for three delays. 500 KB leaves room for larger delay sets.
+export const MAX_LATE_FILL_PROOF_CHARS = 500_000
+const MAX_LATE_DELAYS = 40
+const REQUIRED_LATE_DELAYS = [1, 2, 3]
+// Mirrors BASE_REFERENCE in proof/late_fill.py: the MT5 oracle reference for this HF week.
+const LATE_ORACLE_BASE: Record<string, number> = {
+  trades: 95, net_profit: 69.37, gross_profit: 286.77, gross_loss: -217.4,
+  profit_factor: 1.32, win_rate_pct: 49.47, final_balance: 569.37, open_positions: 0,
+}
+const LATE_BASE_KEYS = Object.keys(LATE_ORACLE_BASE)
+
+export type LateFillRow = {
+  delay_bars: number
+  trades: number
+  net_profit: number
+  gross_profit: number
+  gross_loss: number
+  profit_factor: number | null
+  win_rate_pct: number
+  max_drawdown: number
+  max_drawdown_pct: number
+  final_balance: number
+  open_positions: number
+  pending_orders_placed: number
+  filled_orders: number
+  missed_before_eligible: number
+  canceled_after_eligible_unfilled: number
+  unfilled_at_end: number
+  rejected_at_placement: number
+  triggered_while_ineligible: number
+  gap_through_fills: number
+  trigger_price_fills: number
+}
+export type LateFillBase = {
+  delay_bars: number
+  trades: number
+  net_profit: number
+  gross_profit: number
+  gross_loss: number
+  profit_factor: number | null
+  win_rate_pct: number
+  max_drawdown: number
+  max_drawdown_pct: number
+  final_balance: number
+  open_positions: number
+  pending_orders_placed: number | null
+  rejected_at_placement: number | null
+}
+export type LateFillBaseReference = {
+  ok: boolean
+  diffs: string[]
+  expected: Record<string, number>
+  actual: Record<string, number>
+}
+export type LateFillEvidence = {
+  schema: string
+  window: { from_date: string; to_date: string }
+  generated_utc: string
+  runtime_seconds: number | null
+  engine_version: string
+  engine_sha256: string
+  delays: number[]
+  base: LateFillBase
+  base_reference: LateFillBaseReference
+  results: LateFillRow[]
+  pass: boolean
+  methods: string[]
+  limitations: string[]
+  latency_model: {
+    name: string
+    delay_unit: string
+    eligibility: string
+    entry_fill_rule: string
+    exits: string
+    pending_lifecycle: string
+    spread: string
+  }
+}
+export type LateFillGateRow = LateFillRow & { bars: number; net: number; profitable: boolean }
+export type LateFillGateView = {
+  status: 'pass' | 'fail'
+  title: string
+  subtitle: string
+  summary: string
+  limitation: string
+  method: string
+  caveat: string
+  metrics: ProofGateMetric[]
+  rows: LateFillGateRow[]
+  delays: number[]
+  pass: boolean
+}
+
+function readLateFillRow(value: unknown, what: string, label: string, expectedDelay: number): LateFillRow {
+  const r = replayRecord(value, what, label)
+  const delay = replayInteger(r.delay_bars, what, `${label}.delay_bars`, 1)
+  if (delay !== expectedDelay) throw new Error(`${what} ${label}.delay_bars (${delay}) does not match delay ${expectedDelay}.`)
+  const row: LateFillRow = {
+    delay_bars: delay,
+    trades: replayInteger(r.trades, what, `${label}.trades`, 0),
+    net_profit: replayNumber(r.net_profit, what, `${label}.net_profit`),
+    gross_profit: replayNumber(r.gross_profit, what, `${label}.gross_profit`),
+    gross_loss: replayNumber(r.gross_loss, what, `${label}.gross_loss`),
+    profit_factor: replayOptionalNumber(r.profit_factor, what, `${label}.profit_factor`),
+    win_rate_pct: replayNumber(r.win_rate_pct, what, `${label}.win_rate_pct`),
+    max_drawdown: replayNumber(r.max_drawdown, what, `${label}.max_drawdown`),
+    max_drawdown_pct: replayNumber(r.max_drawdown_pct, what, `${label}.max_drawdown_pct`),
+    final_balance: replayNumber(r.final_balance, what, `${label}.final_balance`),
+    open_positions: replayInteger(r.open_positions, what, `${label}.open_positions`, 0),
+    pending_orders_placed: replayInteger(r.pending_orders_placed, what, `${label}.pending_orders_placed`, 0),
+    filled_orders: replayInteger(r.filled_orders, what, `${label}.filled_orders`, 0),
+    missed_before_eligible: replayInteger(r.missed_before_eligible, what, `${label}.missed_before_eligible`, 0),
+    canceled_after_eligible_unfilled: replayInteger(r.canceled_after_eligible_unfilled, what, `${label}.canceled_after_eligible_unfilled`, 0),
+    unfilled_at_end: replayInteger(r.unfilled_at_end, what, `${label}.unfilled_at_end`, 0),
+    rejected_at_placement: replayInteger(r.rejected_at_placement, what, `${label}.rejected_at_placement`, 0),
+    triggered_while_ineligible: replayInteger(r.triggered_while_ineligible, what, `${label}.triggered_while_ineligible`, 0),
+    gap_through_fills: replayInteger(r.gap_through_fills, what, `${label}.gap_through_fills`, 0),
+    trigger_price_fills: replayInteger(r.trigger_price_fills, what, `${label}.trigger_price_fills`, 0),
+  }
+  if (row.filled_orders !== row.trades + row.open_positions) {
+    throw new Error(`${what} ${label} filled_orders counter is inconsistent with trades + open_positions.`)
+  }
+  if (row.pending_orders_placed !== row.filled_orders + row.missed_before_eligible + row.canceled_after_eligible_unfilled + row.unfilled_at_end) {
+    throw new Error(`${what} ${label} pending_orders_placed counter is inconsistent with the order accounting counters.`)
+  }
+  if (row.gap_through_fills + row.trigger_price_fills !== row.filled_orders) {
+    throw new Error(`${what} ${label} gap_through_fills + trigger_price_fills is inconsistent with filled_orders.`)
+  }
+  if (!replayClose(row.net_profit, row.gross_profit + row.gross_loss)) {
+    throw new Error(`${what} ${label} net_profit is inconsistent with gross_profit + gross_loss.`)
+  }
+  return row
+}
+
+function readLateBaseMetrics(rec: Record<string, unknown>, what: string, label: string): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const key of LATE_BASE_KEYS) out[key] = replayNumber(rec[key], what, `${label}.${key}`)
+  return out
+}
+
+function readLateBaseReference(value: unknown, what: string, label: string, baseMetrics: Record<string, number>): LateFillBaseReference {
+  const br = replayRecord(value, what, label)
+  if (typeof br.ok !== 'boolean') throw new Error(`${what} ${label}.ok must be true or false.`)
+  if (!Array.isArray(br.diffs)) throw new Error(`${what} ${label}.diffs must be a list.`)
+  const diffs = br.diffs.map((item: unknown, index: number) => {
+    if (typeof item !== 'string' || !item.trim()) throw new Error(`${what} ${label}.diffs[${index}] must be text.`)
+    return clip(item.trim(), 80)
+  })
+  const expected = readLateBaseMetrics(replayRecord(br.expected, what, `${label}.expected`), what, `${label}.expected`)
+  const actual = readLateBaseMetrics(replayRecord(br.actual, what, `${label}.actual`), what, `${label}.actual`)
+  for (const key of LATE_BASE_KEYS) {
+    if (!replayClose(expected[key], LATE_ORACLE_BASE[key], 1e-9)) {
+      throw new Error(`${what} ${label}.expected.${key} is inconsistent with the MT5 oracle base reference (${LATE_ORACLE_BASE[key]}).`)
+    }
+    if (!replayClose(actual[key], baseMetrics[key], 1e-9)) {
+      throw new Error(`${what} ${label}.actual.${key} is inconsistent with the base row.`)
+    }
+  }
+  const computedDiffs = LATE_BASE_KEYS.filter(key => !replayClose(actual[key], expected[key], 1e-9))
+  if (diffs.length !== computedDiffs.length || diffs.some((key, index) => key !== computedDiffs[index])) {
+    throw new Error(`${what} ${label}.diffs is inconsistent with expected vs actual base metrics.`)
+  }
+  if (br.ok !== (computedDiffs.length === 0)) throw new Error(`${what} ${label}.ok is inconsistent with its diffs.`)
+  return { ok: br.ok, diffs, expected, actual }
+}
+
+/**
+ * Parse + strictly validate late_fill_evidence.json from proof/late_fill.py. Throws a readable Error.
+ * Delays must include 1..3, every row is finite and counter-consistent, per_delay must equal results,
+ * the base must match the MT5 oracle reference and the pass flag must follow the criteria.
+ */
+export function parseLateFillEvidence(input: string): LateFillEvidence {
+  const what = 'Late-fill evidence'
+  if (typeof input !== 'string') throw new Error('Late-fill evidence must be JSON text.')
+  if (input.length > MAX_LATE_FILL_PROOF_CHARS) {
+    throw new Error(`Late-fill evidence file is too large (${Math.ceil(input.length / 1024)} KB). The limit is ${Math.round(MAX_LATE_FILL_PROOF_CHARS / 1024)} KB.`)
+  }
+  let raw: unknown
+  try {
+    raw = JSON.parse(input)
+  } catch {
+    throw new Error('This file is not valid JSON. Choose the late_fill_evidence.json produced by proof/late_fill.py.')
+  }
+  if (!isRecord(raw)) throw new Error('Late-fill evidence must be a JSON object produced by proof/late_fill.py.')
+  replaySchema(raw, LATE_FILL_SCHEMA, 'late-fill evidence', 'late_fill_evidence.json produced by proof/late_fill.py')
+  replayNonFinite(raw, what)
+
+  const window = replayWindow(raw, what)
+  if (!Array.isArray(raw.delays) || raw.delays.length === 0) throw new Error(`${what} is missing its delays list.`)
+  if (raw.delays.length > MAX_LATE_DELAYS) throw new Error(`${what} has too many delays to read safely.`)
+  const delays = raw.delays.map((item: unknown, index: number) => replayInteger(item, what, `delays[${index}]`, 1))
+  if (new Set(delays).size !== delays.length) throw new Error(`${what} delays must be unique.`)
+  for (const required of REQUIRED_LATE_DELAYS) {
+    if (!delays.includes(required)) throw new Error(`${what} delays must include 1, 2 and 3 M1 bars.`)
+  }
+  if (!Array.isArray(raw.results) || raw.results.length !== delays.length) {
+    throw new Error(`${what} results must have one row per delay (${delays.length} delays, ${Array.isArray(raw.results) ? raw.results.length : 0} rows).`)
+  }
+  const results = raw.results.map((item: unknown, index: number) =>
+    readLateFillRow(item, what, `results[${index}]`, delays[index]))
+
+  const baseRaw = replayRecord(raw.base, what, 'base')
+  const baseDelay = replayInteger(baseRaw.delay_bars, what, 'base.delay_bars', 0)
+  if (baseDelay !== 0) throw new Error(`${what} base.delay_bars must be 0 (zero-latency reference).`)
+  const base: LateFillBase = {
+    delay_bars: baseDelay,
+    trades: replayInteger(baseRaw.trades, what, 'base.trades', 0),
+    net_profit: replayNumber(baseRaw.net_profit, what, 'base.net_profit'),
+    gross_profit: replayNumber(baseRaw.gross_profit, what, 'base.gross_profit'),
+    gross_loss: replayNumber(baseRaw.gross_loss, what, 'base.gross_loss'),
+    profit_factor: replayOptionalNumber(baseRaw.profit_factor, what, 'base.profit_factor'),
+    win_rate_pct: replayNumber(baseRaw.win_rate_pct, what, 'base.win_rate_pct'),
+    max_drawdown: replayNumber(baseRaw.max_drawdown, what, 'base.max_drawdown'),
+    max_drawdown_pct: replayNumber(baseRaw.max_drawdown_pct, what, 'base.max_drawdown_pct'),
+    final_balance: replayNumber(baseRaw.final_balance, what, 'base.final_balance'),
+    open_positions: replayInteger(baseRaw.open_positions, what, 'base.open_positions', 0),
+    pending_orders_placed: replayOptionalInteger(baseRaw.pending_orders_placed, what, 'base.pending_orders_placed'),
+    rejected_at_placement: replayOptionalInteger(baseRaw.rejected_at_placement, what, 'base.rejected_at_placement'),
+  }
+  if (!replayClose(base.net_profit, base.gross_profit + base.gross_loss)) {
+    throw new Error(`${what} base.net_profit is inconsistent with gross_profit + gross_loss.`)
+  }
+  const baseMetrics: Record<string, number> = {}
+  for (const key of LATE_BASE_KEYS) baseMetrics[key] = base[key as keyof LateFillBase] as number
+  const baseReference = readLateBaseReference(raw.base_reference, what, 'base_reference', baseMetrics)
+
+  const criteria = replayRecord(raw.criteria, what, 'criteria')
+  const criteriaBr = readLateBaseReference(criteria.base_reference, what, 'criteria.base_reference', baseMetrics)
+  if (JSON.stringify(criteriaBr) !== JSON.stringify(baseReference)) {
+    throw new Error(`${what} criteria.base_reference differs from base_reference.`)
+  }
+
+  const perDelay = replayRecord(raw.per_delay, what, 'per_delay')
+  if (Object.keys(perDelay).length !== delays.length) {
+    throw new Error(`${what} per_delay keys must match the delays.`)
+  }
+  for (let index = 0; index < delays.length; index += 1) {
+    const key = String(delays[index])
+    if (!(key in perDelay)) throw new Error(`${what} per_delay is missing delay ${key}.`)
+    const copy = readLateFillRow(perDelay[key], what, `per_delay[${key}]`, delays[index])
+    if (JSON.stringify(copy) !== JSON.stringify(results[index])) {
+      throw new Error(`${what} per_delay row for delay ${key} differs from results.`)
+    }
+  }
+
+  const allPositive = results.every(row => row.net_profit > 0)
+  if (typeof criteria.delays_all_net_positive !== 'boolean') throw new Error(`${what} criteria.delays_all_net_positive must be true or false.`)
+  if (criteria.delays_all_net_positive !== allPositive) {
+    throw new Error(`${what} criteria.delays_all_net_positive is inconsistent with results.`)
+  }
+  const perDelayPositive = criteria.per_delay_net_positive
+  if (!isRecord(perDelayPositive) || Object.keys(perDelayPositive).length !== delays.length) {
+    throw new Error(`${what} criteria.per_delay_net_positive is inconsistent with results.`)
+  }
+  for (const row of results) {
+    if (perDelayPositive[String(row.delay_bars)] !== (row.net_profit > 0)) {
+      throw new Error(`${what} criteria.per_delay_net_positive is inconsistent with results.`)
+    }
+  }
+  if (typeof criteria.pass !== 'boolean') throw new Error(`${what} criteria.pass must be true or false.`)
+  if (typeof raw.pass !== 'boolean') throw new Error(`${what} pass must be true or false.`)
+  const expectedPass = baseReference.ok && allPositive
+  if (raw.pass !== expectedPass || criteria.pass !== expectedPass) {
+    throw new Error(`${what} pass flag is inconsistent with its base reference and delayed results (expected ${expectedPass ? 'PASS' : 'FAIL'}).`)
+  }
+
+  const methods = replayStrings(raw.methods, what, 'methods', 20, 1200)
+  const limitations = replayStrings(raw.limitations, what, 'limitations', 30, 900)
+  const latencyRaw = replayRecord(raw.latency_model, what, 'latency_model')
+  const latency_model = {
+    name: replayText(latencyRaw.name, what, 'latency_model.name', 300),
+    delay_unit: replayText(latencyRaw.delay_unit, what, 'latency_model.delay_unit', 200),
+    eligibility: replayText(latencyRaw.eligibility, what, 'latency_model.eligibility', 800),
+    entry_fill_rule: replayText(latencyRaw.entry_fill_rule, what, 'latency_model.entry_fill_rule', 900),
+    exits: replayText(latencyRaw.exits, what, 'latency_model.exits', 800),
+    pending_lifecycle: replayText(latencyRaw.pending_lifecycle, what, 'latency_model.pending_lifecycle', 800),
+    spread: replayText(latencyRaw.spread, what, 'latency_model.spread', 800),
+  }
+  const engine = replayEngine(raw)
+  const generatedUtc = typeof raw.generated_utc === 'string' ? clip(raw.generated_utc, 60) : ''
+  const runtime = replayOptionalNumber(raw.runtime_seconds, what, 'runtime_seconds')
+
+  return {
+    schema: LATE_FILL_SCHEMA,
+    window,
+    generated_utc: generatedUtc,
+    runtime_seconds: runtime,
+    ...engine,
+    delays,
+    base,
+    base_reference: baseReference,
+    results,
+    pass: expectedPass,
+    methods,
+    limitations,
+    latency_model,
+  }
+}
+
+/** The late-fill (delay gate) view derived from validated real evidence. Entry fills only, not live broker. */
+export function deriveLateFillGate(evidence: LateFillEvidence): LateFillGateView {
+  const status: 'pass' | 'fail' = evidence.pass ? 'pass' : 'fail'
+  const label = status === 'pass' ? 'PASS' : 'FAIL'
+  const windowLabel = `${evidence.window.from_date}→${evidence.window.to_date}`
+  const parts = evidence.results.map(row =>
+    `${row.delay_bars} bar${row.delay_bars === 1 ? '' : 's'}: net ${replayMoney(row.net_profit)}, PF ${replayPfText(row.profit_factor)}`)
+  const summary = (
+    `Late-fill replay ${label} — entry fills delayed ${evidence.delays.join(', ')} M1 bars: ${parts.join('; ')}. ` +
+    `Base (0 delay) net ${replayMoney(evidence.base.net_profit)}, PF ${replayPfText(evidence.base.profit_factor)} ` +
+    `${evidence.base_reference.ok ? 'matches' : 'does not match'} the MT5 oracle reference. Entry fills only; not live-broker execution.`
+  )
+  const limitation = (
+    `Entry fills are delayed ${evidence.delays.join(' / ')} M1 bars only; exits (SL/TP, trailing, news/session closes) and order cancellations/modifications are not delayed. ` +
+    'Bar-level M1 OHLC tick/spread model with deterministic N-bar eligibility: no order queue, partial fills, variable latency, requotes, broker slippage beyond the gap rule, commission or swap — not live-broker execution. ' +
+    `One preset, one parity-tested HF engine slice and one week (${windowLabel}); in-sample replay, not out-of-sample or forward evidence.`
+  )
+  const m = evidence.latency_model
+  const method = (
+    `From the attached late-fill evidence (${evidence.results.length} delay rows). ${m.name}. ` +
+    `Eligibility — ${m.eligibility} Entry fill — ${m.entry_fill_rule} Exits — ${m.exits} Spread — ${m.spread} ` +
+    'Pass iff the zero-latency base equals the MT5 oracle reference and every delayed run has net_profit > 0.'
+  )
+  const nets = evidence.results.map(row => replayMoney(row.net_profit)).join(' / ')
+  const pfs = evidence.results.map(row => replayPfText(row.profit_factor)).join(' / ')
+  const delayText = evidence.delays.length === 3 && evidence.delays.join(',') === '1,2,3' ? '1–3' : evidence.delays.join(', ')
+  const caveat = (
+    `net ${nets} and PF ${pfs} at ${evidence.delays.join(' / ')} bars; entry fills delayed ${delayText} M1 bars; ` +
+    'exits/cancels were not delayed; no order queue/partial fills/live-broker simulation; M1 OHLC bar model, not live broker.'
+  )
+  const metrics: ProofGateMetric[] = [
+    { label: 'Base net', value: replayMoney(evidence.base.net_profit), unit: 'USD', format: 'text' },
+    { label: 'Base PF', value: evidence.base.profit_factor, unit: '×', format: 'ratio' },
+    ...evidence.results.flatMap((row): ProofGateMetric[] => [
+      { label: `Delay ${row.delay_bars} net`, value: replayMoney(row.net_profit), unit: 'USD', format: 'text' },
+      { label: `Delay ${row.delay_bars} PF`, value: row.profit_factor, unit: '×', format: 'ratio' },
+    ]),
+    { label: 'Profitable horizons', value: `${evidence.results.filter(row => row.net_profit > 0).length} / ${evidence.results.length}`, unit: 'delays', format: 'text' },
+  ]
+  const rows: LateFillGateRow[] = evidence.results.map(row => ({
+    ...row, bars: row.delay_bars, net: row.net_profit, profitable: row.net_profit > 0,
+  }))
+  return {
+    status,
+    title: 'Late-fill replay',
+    subtitle: `Entry-fill latency replay — ${evidence.delays.join(' / ')} M1-bar delays · ${windowLabel} · deterministic bar-level model, not live broker`,
+    summary, limitation, method, caveat, metrics, rows,
+    delays: evidence.delays,
+    pass: evidence.pass,
+  }
+}
+
+/**
+ * Render-time override: replaces only the delay gate with the late-fill replay rows
+ * (real trades, net, PF, win rate, max DD, gap/trigger fills), recomputes verdict counts. Never mutates.
+ */
+export function applyLateFillGate<T extends {
+  gates: any[]
+  passed: number
+  failed: number
+  insufficient: number
+  verdict: string
+}>(report: T, evidence: LateFillEvidence): T {
+  if (!report || !Array.isArray(report.gates)) return report
+  const view = deriveLateFillGate(evidence)
+  let touched = false
+  const gates = report.gates.map(gate => {
+    if (!gate || gate.id !== 'delay') return gate
+    touched = true
+    return {
+      ...gate,
+      title: view.title,
+      status: view.status,
+      subtitle: view.subtitle,
+      summary: view.summary,
+      limitation: view.limitation,
+      method: view.method,
+      metrics: view.metrics,
+      rows: view.rows,
+      base: undefined,
+      late_fill_mode: true,
+    }
+  })
+  if (!touched) return report
+  const passed = gates.filter(g => g && g.status === 'pass').length
+  const failed = gates.filter(g => g && g.status === 'fail').length
+  const insufficient = gates.filter(g => g && g.status === 'insufficient').length
+  const verdict = failed > 0 ? 'REJECT' : insufficient > 0 ? 'HOLD' : 'ADVANCE'
+  return { ...report, gates, passed, failed, insufficient, verdict } as T
+}
+
+export function lateFillProofStorageKey(runId: string): string {
+  return `piplens.latefillproof.${runId}`
+}
+
+/** Load this run's stored late-fill evidence. Invalid/corrupt storage is reported, never trusted. */
+export function loadStoredLateFillProof(
+  runId: string,
+  storage?: ProofStorage,
+): { evidence: LateFillEvidence | null; error: string } {
+  let raw: string | null
+  try {
+    raw = getStorage(storage).getItem(lateFillProofStorageKey(runId))
+  } catch (error) {
+    return { evidence: null, error: `Stored late-fill evidence could not be read: ${errorText(error)}` }
+  }
+  if (!raw) return { evidence: null, error: '' }
+  try {
+    return { evidence: parseLateFillEvidence(raw), error: '' }
+  } catch (error) {
+    return { evidence: null, error: `Stored late-fill evidence could not be loaded: ${errorText(error)}` }
+  }
+}
+
+/** Validate and persist late-fill evidence for one run. Throws on validation/quota failure. */
+export function storeLateFillProofText(runId: string, input: string, storage?: ProofStorage): void {
+  parseLateFillEvidence(input)
+  try {
+    getStorage(storage).setItem(lateFillProofStorageKey(runId), input)
+  } catch (error) {
+    throw new Error(`Could not save the late-fill evidence to this browser’s local storage (quota exceeded or storage unavailable): ${errorText(error)}`)
+  }
+}
+
+export function removeStoredLateFillProof(runId: string, storage?: ProofStorage): void {
+  try {
+    getStorage(storage).removeItem(lateFillProofStorageKey(runId))
+  } catch (error) {
+    throw new Error(`Could not remove the stored late-fill evidence: ${errorText(error)}`)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Keyed Vetting caveat list. Replaces only the bullets backed by attached evidence.
+// ---------------------------------------------------------------------------
+export type VettingCaveat = { id: string; title: string; text: string; testId?: string }
+
+export function deriveVettingCaveats(input: {
+  barGate?: Pick<BarGateView, 'status' | 'caveat'> | null
+  alteredGate?: Pick<AlteredGateView, 'status' | 'caveat'> | null
+  lateFillGate?: Pick<LateFillGateView, 'status' | 'caveat'> | null
+} = {}): VettingCaveat[] {
+  const caveats: VettingCaveat[] = [{
+    id: 'retrospective-holdout',
+    testId: 'caveat-retrospective-holdout',
+    title: 'Retrospective holdout, not untouched out-of-sample data.',
+    text: 'The report already includes the holdout period; it was not locked away during optimisation.',
+  }]
+  if (input.alteredGate) {
+    caveats.push({
+      id: 'altered-history-caveat',
+      testId: 'altered-history-caveat',
+      title: `Altered M1 history replay ${input.alteredGate.status === 'pass' ? 'PASS' : 'FAIL'}:`,
+      text: input.alteredGate.caveat,
+    })
+  } else {
+    caveats.push({
+      id: 'no-bar-tick-replay',
+      testId: 'caveat-no-bar-tick-replay',
+      title: 'No bar/tick replay.',
+      text: 'PipLens stores closed round trips, not the original price history, so altered-history and replayed-execution tests are only price-sensitivity proxies.',
+    })
+  }
+  if (input.barGate) {
+    caveats.push({
+      id: 'bar-random-caveat',
+      testId: 'bar-random-caveat',
+      title: `Bar-level random-entry null ${input.barGate.status === 'pass' ? 'passed' : 'failed'} on supplied M1 bars.`,
+      text: input.barGate.caveat,
+    })
+  } else {
+    caveats.push({
+      id: 'no-true-random-benchmark',
+      testId: 'caveat-no-true-random-benchmark',
+      title: 'No true random-entry benchmark.',
+      text: 'The null flips realised direction signs; it does not recreate random entries with the same holding times.',
+    })
+  }
+  if (input.lateFillGate) {
+    caveats.push({
+      id: 'late-fill-caveat',
+      testId: 'late-fill-caveat',
+      title: `Late-fill replay ${input.lateFillGate.status === 'pass' ? 'PASS' : 'FAIL'}:`,
+      text: input.lateFillGate.caveat,
+    })
+  } else {
+    caveats.push({
+      id: 'late-fill-proxy',
+      testId: 'caveat-late-fill-proxy',
+      title: 'Late-fill is a proxy.',
+      text: 'Costs are applied to realised trades, not actual fills on future bars, so spread spikes, missed fills and order rejection are not simulated.',
+    })
+  }
+  caveats.push({
+    id: 'no-live-approval',
+    testId: 'caveat-no-live-approval',
+    title: 'No live approval.',
+    text: 'Even a full pass only earns independent forward/demo testing; it does not prove future profitability or remove overfitting risk.',
+  })
+  return caveats
+}

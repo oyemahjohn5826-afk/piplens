@@ -11,9 +11,14 @@ import { isUploadedId } from '../engine/uploadStore'
 import { Metric } from './ui'
 import ProofEvidence, { ProofRowsTable } from './ProofEvidence'
 import BarProofEvidence from './BarProofEvidence'
+import AlteredHistoryEvidence from './AlteredHistoryEvidence'
+import LateFillEvidence from './LateFillEvidence'
 import {
-  applyBarGate, applyProofGate, deriveBarGate, deriveProofGate, loadStoredBarProof, loadStoredProof,
-  type BarBenchmark, type ProofManifest, type ProofRow,
+  applyAlteredGate, applyBarGate, applyLateFillGate, applyProofGate, deriveAlteredGate, deriveBarGate,
+  deriveLateFillGate, deriveProofGate, deriveVettingCaveats, loadStoredAlteredProof, loadStoredBarProof,
+  loadStoredLateFillProof, loadStoredProof,
+  type AlteredHistoryEvidence as AlteredHistoryEvidenceModel, type BarBenchmark, type LateFillEvidence as LateFillEvidenceModel,
+  type ProofManifest, type ProofRow,
 } from '../proofModel'
 
 type GateStatus = 'pass' | 'fail' | 'insufficient'
@@ -68,6 +73,8 @@ type VettingGate = {
   bar_proof_mode?: boolean
   bar_proof_window_mismatch?: boolean
   bar_proof_mismatch_message?: string
+  altered_proof_mode?: boolean
+  late_fill_mode?: boolean
 }
 type VettingReport = {
   version: string
@@ -257,6 +264,28 @@ function GateExtra({ gate }: { gate: VettingGate }) {
     </div>
   }
   if (gate.id === 'delay' && gate.rows?.length) {
+    if (gate.late_fill_mode) {
+      return <>
+        <div className="vet-mini-table-wrap">
+          <table className="vet-mini-table" data-testid="delay-proof-table">
+            <thead><tr>
+              <th>Entry delay</th><th>Trades</th><th>Net</th><th>PF</th>
+              <th>Win rate</th><th>Max DD</th><th>Gap / trigger fills</th>
+            </tr></thead>
+            <tbody>{gate.rows.map((row: any) => <tr key={row.bars}>
+              <td>{row.bars} bar{row.bars === 1 ? '' : 's'}</td>
+              <td>{fmt(row.trades, 0)}</td>
+              <td>{money(row.net, 2, true)}</td>
+              <td>{row.profit_factor === null || row.profit_factor === undefined ? '∞*' : fmt(row.profit_factor, 2)}</td>
+              <td>{fmt(row.win_rate_pct, 2)}%</td>
+              <td>{money(row.max_drawdown, 2)} ({fmt(row.max_drawdown_pct, 2)}%)</td>
+              <td>{fmt(row.gap_through_fills, 0)} / {fmt(row.trigger_price_fills, 0)}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>
+        <div className="text-[10.5px] text-slate-500 leading-relaxed mt-2">Derived from the attached late-fill evidence — it replaces the adverse-cost proxy for this gate only. Entry fills only; exits/cancels not delayed; M1 OHLC model, not live broker.</div>
+      </>
+    }
     return <div className="vet-mini-table-wrap">
       <table className="vet-mini-table">
         <thead><tr><th>Entry delay</th><th>Net after adverse cost</th><th>Status</th></tr></thead>
@@ -266,6 +295,11 @@ function GateExtra({ gate }: { gate: VettingGate }) {
           <td className={row.profitable ? 'positive font-semibold' : 'negative font-semibold'}>{row.profitable ? 'Profitable' : 'Loss'}</td>
         </tr>)}</tbody>
       </table>
+    </div>
+  }
+  if (gate.id === 'noise' && gate.altered_proof_mode) {
+    return <div className="mt-3">
+      <div className="text-[10.5px] text-slate-500 leading-relaxed">Derived from the attached altered-history evidence — it replaces the price-shock proxy for this gate only. Synthetic replay on altered M1 histories; higher-timeframe pivot bars stayed original, so this is not full tick replay.</div>
     </div>
   }
   if (gate.id === 'random' && gate.bar_proof_mode) {
@@ -322,6 +356,8 @@ function GateCard({ gate }: { gate: VettingGate }) {
             </span>
             {gate.proof_mode && <span className="tag-chip" data-testid="gate-proof-chip">MT5 proof applied</span>}
             {gate.bar_proof_mode && <span className="tag-chip" data-testid="gate-barproof-chip">Bar benchmark applied</span>}
+            {gate.altered_proof_mode && <span className="tag-chip" data-testid="gate-alteredproof-chip">Altered-history evidence applied</span>}
+            {gate.late_fill_mode && <span className="tag-chip" data-testid="gate-latefillproof-chip">Late-fill replay applied</span>}
           </div>
           <p className="text-[10.5px] text-slate-500 mt-0.5 leading-snug">{gate.subtitle}</p>
         </div>
@@ -355,6 +391,10 @@ export default function Vetting({ run }: { run: RunPayload }) {
   const [proofStoredError, setProofStoredError] = useState('')
   const [barEvidence, setBarEvidence] = useState<BarBenchmark | null>(null)
   const [barStoredError, setBarStoredError] = useState('')
+  const [alteredEvidence, setAlteredEvidence] = useState<AlteredHistoryEvidenceModel | null>(null)
+  const [alteredStoredError, setAlteredStoredError] = useState('')
+  const [lateFillEvidence, setLateFillEvidence] = useState<LateFillEvidenceModel | null>(null)
+  const [lateFillStoredError, setLateFillStoredError] = useState('')
 
   useEffect(() => {
     let cancelled = false
@@ -367,6 +407,12 @@ export default function Vetting({ run }: { run: RunPayload }) {
     const storedBar = loadStoredBarProof(run.id)
     setBarEvidence(storedBar.evidence)
     setBarStoredError(storedBar.error)
+    const storedAltered = loadStoredAlteredProof(run.id)
+    setAlteredEvidence(storedAltered.evidence)
+    setAlteredStoredError(storedAltered.error)
+    const storedLateFill = loadStoredLateFillProof(run.id)
+    setLateFillEvidence(storedLateFill.evidence)
+    setLateFillStoredError(storedLateFill.error)
     apiGet<VettingReport>(`/api/runs/${encodeURIComponent(run.id)}/vet`)
       .then(data => {
         if (cancelled) return
@@ -442,6 +488,8 @@ export default function Vetting({ run }: { run: RunPayload }) {
       <span className="tag-chip">Evidence: report-only</span>
       {proof&&<span className="tag-chip" data-testid="proof-attached-chip">Real-execution proof attached</span>}
       {barEvidence&&<span className="tag-chip" data-testid="barproof-attached-chip">Bar benchmark attached</span>}
+      {alteredEvidence&&<span className="tag-chip" data-testid="alteredproof-attached-chip">Altered-history evidence attached</span>}
+      {lateFillEvidence&&<span className="tag-chip" data-testid="latefillproof-attached-chip">Late-fill evidence attached</span>}
       {STATIC_MODE&&isUploadedId(run.id)&&<span className="tag-chip" data-testid="vet-uploaded-label">Uploaded on this device</span>}
       <button type="button" className="vet-btn-secondary" onClick={downloadJson} disabled={!report}>
         <Download size={13} aria-hidden="true" /> Download JSON
@@ -464,9 +512,14 @@ export default function Vetting({ run }: { run: RunPayload }) {
   }
 
   const withProof = proof ? applyProofGate(report, proof) : report
-  const displayReport = barEvidence ? applyBarGate(withProof, barEvidence) : withProof
+  const withBar = barEvidence ? applyBarGate(withProof, barEvidence) : withProof
+  const withAltered = alteredEvidence ? applyAlteredGate(withBar, alteredEvidence) : withBar
+  const displayReport = lateFillEvidence ? applyLateFillGate(withAltered, lateFillEvidence) : withAltered
   const proofGate = proof ? deriveProofGate(proof, report.config, report.run) : null
   const barGate = barEvidence ? deriveBarGate(barEvidence, report.run) : null
+  const alteredGate = alteredEvidence ? deriveAlteredGate(alteredEvidence) : null
+  const lateFillGate = lateFillEvidence ? deriveLateFillGate(lateFillEvidence) : null
+  const caveats = deriveVettingCaveats({ barGate, alteredGate, lateFillGate })
   const baseline = reportGate(displayReport, 'baseline')
   const holdout = reportGate(displayReport, 'holdout')
   const noise = reportGate(displayReport, 'noise')
@@ -488,10 +541,15 @@ export default function Vetting({ run }: { run: RunPayload }) {
     : grid?.available_count !== undefined && grid?.required_grid_size !== undefined
       ? `${grid.available_count} / ${grid.required_grid_size}` : '—'
   const headline = [
-    {
-      label: 'Worst noise net', value: noiseWorst !== null && noiseWorst !== undefined ? money(noiseWorst, 0, true) : '—',
-      sub: noiseWorst !== null && noiseWorst !== undefined ? `${fmt(noise?.sensitivity_coverage_pct, 0)}% priced sensitivity · ${fmt(noise?.paths, 0)} paths` : 'Needs price-sensitive closed trades',
-    },
+    alteredGate
+      ? {
+        label: 'Worst altered-history net', value: money(alteredGate.worstNet, 2, true),
+        sub: `${fmt(alteredGate.profitable, 0)} / ${fmt(alteredGate.paths, 0)} histories profitable · required ${Number.isInteger(alteredGate.requiredPct) ? fmt(alteredGate.requiredPct, 0) : fmt(alteredGate.requiredPct, 2)}% · synthetic M1 replay, not OOS`,
+      }
+      : {
+        label: 'Worst noise net', value: noiseWorst !== null && noiseWorst !== undefined ? money(noiseWorst, 0, true) : '—',
+        sub: noiseWorst !== null && noiseWorst !== undefined ? `${fmt(noise?.sensitivity_coverage_pct, 0)}% priced sensitivity · ${fmt(noise?.paths, 0)} paths` : 'Needs price-sensitive closed trades',
+      },
     {
       label: 'Holdout PF', value: holdoutPfText,
       sub: holdout?.holdout ? `${fmt(holdout.holdout.trades, 0)} trades · retrospective last ${fmt(report.config.holdout_pct, 0)}%` : 'No non-empty holdout split',
@@ -543,6 +601,20 @@ export default function Vetting({ run }: { run: RunPayload }) {
       evidence={barEvidence}
       storedError={barStoredError}
       onEvidenceChange={evidence => { setBarEvidence(evidence); setBarStoredError('') }}
+    />
+    <AlteredHistoryEvidence
+      key={`altered-${run.id}`}
+      runId={run.id}
+      evidence={alteredEvidence}
+      storedError={alteredStoredError}
+      onEvidenceChange={evidence => { setAlteredEvidence(evidence); setAlteredStoredError('') }}
+    />
+    <LateFillEvidence
+      key={`latefill-${run.id}`}
+      runId={run.id}
+      evidence={lateFillEvidence}
+      storedError={lateFillStoredError}
+      onEvidenceChange={evidence => { setLateFillEvidence(evidence); setLateFillStoredError('') }}
     />
 
     {STATIC_MODE&&<section className="card p-4 md:p-5" aria-labelledby="vet-browser-title" data-testid="vet-browser-note">
@@ -662,13 +734,7 @@ export default function Vetting({ run }: { run: RunPayload }) {
       <div className="card vet-caveat-card">
         <div className="flex items-center gap-2"><Info size={15} className="text-[#147497]" aria-hidden="true" /><h3 id="vet-caveats-title" className="font-bold text-[14px] text-slate-800">What this does not prove</h3></div>
         <ul className="vet-caveat-list">
-          <li><b>Retrospective holdout, not untouched out-of-sample data.</b> The report already includes the holdout period; it was not locked away during optimisation.</li>
-          <li><b>No bar/tick replay.</b> PipLens stores closed round trips, not the original price history, so altered-history and replayed-execution tests are only price-sensitivity proxies.</li>
-          {barGate
-            ? <li data-testid="bar-random-caveat"><b>Bar-level random-entry null {barGate.status === 'pass' ? 'passed' : 'failed'} on supplied M1 bars.</b> {barGate.caveat}</li>
-            : <li><b>No true random-entry benchmark.</b> The null flips realised direction signs; it does not recreate random entries with the same holding times.</li>}
-          <li><b>Late-fill is a proxy.</b> Costs are applied to realised trades, not actual fills on future bars, so spread spikes, missed fills and order rejection are not simulated.</li>
-          <li><b>No live approval.</b> Even a full pass only earns independent forward/demo testing; it does not prove future profitability or remove overfitting risk.</li>
+          {caveats.map(caveat => <li key={caveat.id} data-testid={caveat.testId}><b>{caveat.title}</b> {caveat.text}</li>)}
         </ul>
       </div>
       <div className="card vet-caveat-card">
