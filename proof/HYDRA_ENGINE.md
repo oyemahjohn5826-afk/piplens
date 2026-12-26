@@ -1,9 +1,12 @@
 # HYDRA HF replay engine and parity harness (two windows)
 
 Status: **EXACT parity on the original smoke window (2025-05-01 → 2025-05-08, HF /
-InpTradingMode=0, base preset)** — trade-level and EA-event-level. A fresh second
-window (2025-05-08 → 2025-05-22) is only **partially matched after one real fix —
-179/181 entries, 174/181 strict, verdict INCOMPLETE** (see "Generalization check" below).
+InpTradingMode=0, base preset)** — trade-level and EA-event-level (95/95 trades,
+731/731 recorder events). A fresh second window (2025-05-08 → 2025-05-22) is now
+**181/181 entries, 179/181 strict, verdict INCOMPLETE** after the parity3 fixes
+(see "Generalization check" and "parity3 fixes" below). The two strict misses are an
+oracle-report reconstruction swap (GR-DPV/GR-MAJ); the oracle recorder trace itself
+matches the replay 1418/1418 events. A separate 0.80 swap on one window-2 deal is not modelled.
 
 | | MT5 oracle report | Python replay |
 |---|---:|---:|
@@ -34,22 +37,27 @@ sha256 `58b5a22f1dbadab116649132a7e4edc308f18d9947d2327b3b9d3a6819f94d03`; manif
 `proof/results/parity-window-2025-05-08_2025-05-22/manifest.json`. No MT5 is needed to re-run
 parity: the report and manifest are on disk.
 
-| 2025-05-08 → 2025-05-22 | MT5 oracle report | Python replay (after fix) |
+| 2025-05-08 → 2025-05-22 | MT5 oracle report | Python replay (after parity3 fixes) |
 |---|---:|---:|
-| trades | 181 | 180 |
-| net profit | +$422.40 | +$424.44 |
-| gross profit / loss | 797.58 / −375.18 | 798.63 / −374.19 |
-| profit factor | 2.13 | 2.13 |
-| win rate | 62.43 % | 62.78 % |
-| final balance (from $500; report summary) | $922.40 | $924.44 |
+| trades | 181 | 181 |
+| net profit | +$422.40 | +$421.60 |
+| gross profit / loss | 797.58 / −375.18 | 796.78 / −375.18 |
+| profit factor | 2.13 | 2.12 |
+| win rate | 62.43 % | 62.43 % |
+| final balance (from $500; report summary) | $922.40 | $921.60 |
 | open positions at end | 0 | 0 |
-| entries matched (side, open time, open price, volume) | — | **179 / 181 (98.90 %)** |
-| strict trades matched (above + close time, close price) | — | **174 / 181 (96.13 %)** |
+| entries matched (side, open time, open price, volume) | — | **181 / 181 (100 %)** |
+| strict trades matched (above + close time, close price) | — | **179 / 181 (98.90 %)** |
+| recorder events matched (window-2 trace, 1418) | — | **1418 / 1418** |
 | verdict | — | **INCOMPLETE** |
 
-First divergence after the fix (index 85 by close time): GR-SWB SELL 0.03 opened 2025-05-14
-04:01:20 @ 3227.82 — oracle close 04:01:40 @ 3228.15, replay close 04:01:20 @ 3228.15. Same
-entry, same close price, same profit (−0.99); only the close timestamp differs.
+First divergence in the strict sort (index 100): the GR-DPV / GR-MAJ same-price sell pair
+(2025-05-14 12:36:40 / 12:37:40 @ 3203.36): the HTML-report reconstruction attributes the
+12:38:40 @ 3203.17 exit to GR-MAJ and 12:39:59 @ 3201.16 to GR-DPV; the replay gives
+GR-DPV 12:38:40 @ 3203.17 and GR-MAJ 12:39:59 @ 3201.16. The oracle's own recorder trace
+(HYDRAW2.csv EXIT events, tickets 159/324) agrees with the replay — the strict misses are
+a report-reconstruction ambiguity, not a replay difference. The remaining −$0.80 net is an
+oracle swap on one GR-MOM deal (see "Remaining window-2 divergences").
 
 `exits_matched_among_entries` in the parity JSON counts close (time, price) pairs only among
 entry-matched trades (174 here; not a separate 100 % claim). The harness
@@ -79,23 +87,54 @@ first divergence was GR-INB BUY 0.02 opened 2025-05-08 20:27:40 @ 3311.17: oracl
   `test_trailing_modify_failure_while_market_closed_falls_back_to_virtual_stop` and
   `test_trailing_modify_works_in_open_session`.
 
-### Known remaining divergences (window 2, not fixed this round)
+### parity3 fixes (window 2: same-tick fills and a frozen trailing modify)
 
-* Oracle entry with no replay entry: GR-SWB SELL 0.03 2025-05-14 04:04:40 @ 3227.82 (oracle
-  closes 04:04:59 @ 3228.15, −$0.99).
-* Same entry, volume differs: GR-ASR BUY 2025-05-20 08:52:40 @ 3231.11 — oracle 0.03, replay
-  0.04 (close time/price the same; profit 5.55 vs 7.40).
-* Entry-matched, close timestamp only: GR-SWB 2025-05-14 04:01:20 (oracle 04:01:40, replay
-  04:01:20; the first divergence above) and 12:18:59 (oracle 12:19:00); GR-LDN BUY 2025-05-18
-  23:10:00 (oracle 23:10:20). Same close prices/profits.
-* Exit attribution swapped between two same-price/same-volume sells: GR-DPV (opened
-  2025-05-14 12:36:40) and GR-MAJ (12:37:40). Oracle: DPV closes 12:39:59 @ 3201.16, MAJ
-  12:38:40 @ 3203.17; the replay attributes those closes the other way round.
-* Hypothesis only (not fixed/proven): some close-time gaps look like same-tick fill→SL/TP
-  ordering (the replay checks newly opened positions' SL/TP in the same tick as the fill, the
-  oracle seems to do it on the next tick). This was **not** changed.
-* Event-level parity was NOT evaluated for window 2 (no recorder trace was produced); the
-  731-event match applies to window 1 only.
+* **Same-tick fill → SL/TP ordering (fixed).** The tester checks stops of a position only from
+  the tick AFTER its pending order fills. `proof/hydra_engine.py::_pre_tick` now skips
+  `pos["open_time"] == now` in the SL/TP loop. Effects in window 2: SWB 2025-05-14 04:01:20
+  closes at 04:01:40 (not 04:01:20), which lets the slot re-arm at 04:01:40 and produces the
+  previously missing SWB SELL 0.03 at 04:04:40 (closes 04:04:59); SWB 12:18:59 closes 12:19:00;
+  LDN BUY 2025-05-18 23:10:00 closes 23:10:20; the delayed closes lower equity by $0.80 at
+  2025-05-20 08:52:40 so GR-ASR BUY sizes 0.03 (was 0.04). Window 1 stays 95/95 trades and
+  731/731 events.
+* **Frozen PositionModify after a fill tick (fixed).** When a position filled on this tick
+  already has its TP reached at the quote, the EA's same-tick trailing modify is rejected
+  (`rc=10029`) and falls back to `virt` with the broker SL unchanged.
+  `proof/hydra_engine.py::_stops_already_hit` + the `TRAIL_VIRT` branch in `_manage_trailing`
+  reproduce it: GR-LDN 2025-05-18 23:10:00 trail to 3241.19 rejected (SL stays 3205.34), TP
+  closes 23:10:20. The previous rule only modelled closed-session modify failures (`rc=10018`).
+* New unit tests in `tests/proof/test_hydra_engine.py`: sell fill through SL and buy fill
+  through TP close on the next tick (not the fill tick), an earlier-fill position still closes
+  on the current tick, and the frozen trailing modify leaves logicalSL moved but broker SL old.
+* **Window-2 recorder trace (new evidence).** Terminal-dev2 was run `/portable
+  /config:...\mt5trace\w2_trace.ini` (13 s, exited 0, only that terminal) with the pinned
+  13f9f68 build, InpRecordData=true, InpRecordFile=HYDRAW2. Artifacts (gitignored):
+  `proof/results/hydra-parity/mt5trace/HYDRAW2.csv` (1418 rows, sha256 `c35df5a3c11b2cb0…`)
+  and `w2_trace_report.htm` (181 trades, same report summary, strict-key trade multiset equal
+  to the oracle report; sha256 `6d37891c0acfd48c…`). After the fixes the replay event stream
+  matches all 1418 rows (times, events, strategies, sides, prices, SL/TP, volumes; ticket
+  numbers/random comment codes are excluded) via `proof/results/hydra-parity/w2_cmp_events.py`.
+  Window-1 events were re-checked after the fixes: 731/731, 0 diffs.
+
+### Remaining window-2 divergences (parity3, not fixed)
+
+* **DPV/MAJ exit attribution (oracle-report reconstruction artifact, not a replay difference).**
+  The HTML report has no position ids. `ingest_mt5.reconstruct_trades` pairs each out deal to
+  the equal profit-implied in deal nearest in time, which swaps the two same-price/same-volume
+  sells: report says GR-MAJ closes 12:38:40 @ 3203.17 and GR-DPV 12:39:59 @ 3201.16. The oracle
+  recorder trace shows `EXIT GR-DPV 12:38:40` (ticket 159, entry 12:36:40) and `EXIT GR-MAJ
+  12:39:59` (ticket 324, entry 12:37:40) — exactly the replay. The raw oracle deals at those
+  closes also match the replay (12:38:40 @ 3203.17, 12:39:59 @ 3201.16). The harness was left
+  comparing report-reconstructed trades unchanged, so strict trades stay 179/181 and the
+  suite stays INCOMPLETE (all_exact=false).
+* **Swap not modelled (new finding).** Oracle GR-MOM SELL 0.04 opened 2025-05-19 23:31:40
+  closes 2025-05-20 00:20:40 @ 3219.55: deal profit 0.44 + swap **0.80** = net 1.24
+  (raw deal 301; balance 804.98 → 806.22). The replay models price profit only (0.44), which
+  is the whole −$0.80 net difference (421.60 vs 422.40, PF 2.12 vs 2.13, final 921.60 vs
+  922.40). Window 1 has no such swap. The earlier note "No commission/swap in the oracle deals"
+  was wrong for window 2.
+* Strict coverage is measured against report-reconstructed trades; across the two windows
+  only the 2 DPV/MAJ trades above are strict misses. Entry coverage is 181/181.
 
 ## Important: the oracle was produced by an older EA build than `src` HEAD
 
@@ -151,9 +190,12 @@ python -X utf8 -m unittest tests.proof.test_hydra_engine tests.proof.test_hydra_
 python -X utf8 -m unittest discover -s tests/proof -p "test_*.py" -v
 ```
 
-Measured on 2026-12-26 after the virtual-trail fix: HYDRA engine+parity tests 22/22 OK in
-~14 s; suite tests 3/3 OK; full `tests/proof` suite 136/136 OK in ~74 s. Results include
-the full-week replay test.
+Measured on 2026-12-26 after the parity3 fixes: `tests.proof.test_hydra_engine` +
+`test_hydra_parity` + `test_hydra_parity_suite` 29/29 OK in ~16 s
+(`parity3-hydra-tests.log`); full `tests/proof` suite **140/140 OK** in ~77 s
+(`parity3-all-proof-tests.log`). `python -X utf8 -m proof.hydra_parity_suite` exits **1**:
+window 1 EXACT_PARITY 95/95 strict; window 2 INCOMPLETE 181 trades, 181/181 entries,
+179/181 strict (`parity3-suite-final.log`; suite JSON under `proof/results/hydra-parity/suite/`).
 
 Default paths in `hydra_parity.py`: report
 `proof/results/smoke-2025-05-01_2025-05-08/reports/base.htm`, preset
@@ -224,7 +266,9 @@ recorder trace (`InpRecordData=true` copy of the base INI; CSV saved at
 6. The single news-driven market close is stamped 15:00:05 in the report although
    the EA request tick was 15:00:00 (price/P&L identical). That 5 s is applied to
    EA market closes only; SL/TP exits use the tick time.
-7. No commission/swap in the oracle deals; not modelled.
+7. Commission is 0 in both windows. Window 1 has no swap; window 2's GR-MOM
+   2025-05-19 23:31:40 → 2025-05-20 00:20:40 deal carries swap +0.80 (not modelled; see
+   "Remaining window-2 divergences").
 8. Trailing `PositionModify` / virtual `PositionClose` calls during the closed session
    (hour 22, 23:00–23:04) are rejected; the EA keeps the old broker SL, keeps updating
    `logicalSL`, retries the close each tick, and closes at the first reopen tick's market
@@ -245,9 +289,10 @@ numbers and random comment codes. Comparison script: `proof/results/hydra-parity
 * Risk shields that are off in the base preset (ZoneRisk, prop guard, daily-loss,
   shock guard, ATR break-even) are not ported; `SpreadOK`, news, sessions are.
 * Generalisation is still narrow: only these two May-2025 windows were checked and
-  window 2 is not exact (see remaining divergences). No claim for other periods/presets,
+  window 2 is not trade-level exact (see remaining divergences); its recorder events are
+  exact (1418/1418) after parity3. No claim for other periods/presets,
   the newer `src` HEAD rules, other spreads, brokers or tick models; live trading;
-  forward tests; event-level parity for window 2.
+  forward tests.
 * Performance: ~7 s for the week (27.5k OHLC ticks) in plain Python — right for one
   week/neighbour checks, not optimised with numba for multi-year altered-history
   reruns.

@@ -683,6 +683,15 @@ class HydraEngine:
                             self._on_position_gone(sid, side, k, True, now)
 
     # ---- trailing ---------------------------------------------------------
+    @staticmethod
+    def _stops_already_hit(side: int, sl: float, tp: float, bid: float, ask: float) -> bool:
+        """Oracle: a PositionModify on a position whose SL/TP is already reached at the
+        current quote is rejected as frozen (rc=10029). Window 2: GR-LDN BUY 2025-05-18
+        23:10:00, bid 3242.49 above TP 3236.34 -> TRAIL_VIRT rc=10029."""
+        if side == 0:
+            return bid <= sl + EPS or bid >= tp - EPS
+        return ask >= sl - EPS or ask <= tp + EPS
+
     def _manage_trailing(self, now: int, bid: float, ask: float) -> None:
         for sid in range(GHOSTS):
             c = self.ghosts[sid]
@@ -716,6 +725,11 @@ class HydraEngine:
                                             self._rec("TRAIL_VIRT", sid, side, bid, cand, tp, s.vol,
                                                       s.ticket, s.comment, "rc=10018")
                                         s.virt = True
+                                    elif self._stops_already_hit(side, cur_sl, tp, bid, ask):
+                                        if not s.virt:
+                                            self._rec("TRAIL_VIRT", sid, side, bid, cand, tp, s.vol,
+                                                      s.ticket, s.comment, "rc=10029")
+                                        s.virt = True
                                     else:
                                         pos["sl"] = cand
                                         s.sl = cand
@@ -740,6 +754,11 @@ class HydraEngine:
                                         if not s.virt:
                                             self._rec("TRAIL_VIRT", sid, side, ask, cand, tp, s.vol,
                                                       s.ticket, s.comment, "rc=10018")
+                                        s.virt = True
+                                    elif self._stops_already_hit(side, cur_sl, tp, bid, ask):
+                                        if not s.virt:
+                                            self._rec("TRAIL_VIRT", sid, side, ask, cand, tp, s.vol,
+                                                      s.ticket, s.comment, "rc=10029")
                                         s.virt = True
                                     else:
                                         pos["sl"] = cand
@@ -1293,8 +1312,12 @@ class HydraEngine:
                                 "fill_kind": fill_kind,
                                 "triggered_while_ineligible": meta["triggered_while_ineligible"],
                             })
-        # 2) SL / TP of open positions
+        # 2) SL / TP of open positions. The tester checks stops before pending orders
+        #    trigger, so a position filled on this tick cannot exit until the next tick
+        #    (window 2: SWB 2025-05-14 04:01:20/12:18:59, LDN 2025-05-18 23:10:00).
         for ticket, pos in list(self.positions.items()):
+            if pos["open_time"] == now:
+                continue
             side = pos["side"]
             if side == 0:
                 if bid <= pos["sl"] + EPS:

@@ -161,6 +161,86 @@ class EngineUnitTests(unittest.TestCase):
         self.assertFalse(s.virt)
         self.assertEqual(e.trades, [])
 
+    def test_trailing_modify_on_position_already_past_tp_is_rejected_as_frozen(self):
+        # 2025-05-18 23:10:00 GR-LDN BUY: filled at 3211.34 on a gap tick (bid 3242.49) already
+        # above TP 3236.34. The recorder shows the same-tick trail to 3241.19 rejected
+        # (TRAIL_VIRT rc=10029); the broker SL stays 3205.34 and the TP closes on the next tick.
+        e = self._trailing_engine(ticket=439, sid=8, side=0)
+        s = e.slots[8][0][0]
+        s.entry = e.positions[439]["entry"] = 3211.34
+        s.sl = e.positions[439]["sl"] = 3205.34
+        s.tp = e.positions[439]["tp"] = 3236.34
+        s.logicalSL = 3205.34
+        s.peak = 3211.34
+        e._live_trades[439]["open_price"] = 3211.34
+        e._manage_trailing(_ts("2025.05.18", "23:10"), 3242.49, 3243.00)
+        self.assertEqual(s.logicalSL, 3241.19)
+        self.assertEqual(e.positions[439]["sl"], 3205.34)
+        self.assertEqual(s.sl, 3205.34)
+        self.assertTrue(s.virt)
+        self.assertEqual(e.trades, [])
+        self.assertEqual(e.events[-1]["event"], "TRAIL_VIRT")
+        self.assertEqual(e.events[-1]["detail"], "rc=10029")
+        self.assertEqual(e.events[-1]["sl"], 3241.19)
+
+    def _pending_engine(self, sid, side, entry, sl, tp, ticket=7):
+        """Engine shell with one resting stop order, ready for ``_pre_tick``."""
+        e = HydraEngine.__new__(HydraEngine)
+        e.ghosts = self.cfg["ghosts"]
+        e.slots = [[[Slot() for _ in range(MAX_SLOTS)] for _ in range(SIDES)] for _ in range(GHOSTS)]
+        s = e.slots[sid][side][0]
+        s.active, s.state, s.ticket = True, 1, ticket
+        s.entry, s.sl, s.tp, s.vol = entry, sl, tp, 0.01
+        s.logicalSL, s.peak = sl, entry
+        s.code, s.comment = "TEST", e.ghosts[sid]["label"] + "|TEST"
+        e.positions = {}
+        e.live_pending = {ticket}
+        e.closed_tickets = set()
+        e.trades, e.balance, e.events = [], 500.0, []
+        e.tick_stamp = 0
+        e._live_trades = {}
+        e.place_fail = 0
+        e.fill_latency_bars = 0
+        return e
+
+    def test_sell_fill_through_sl_stays_open_until_next_tick(self):
+        # 2025-05-14 04:01:20 SWB: the fill tick's ask is already above the re-armed SL
+        # 3228.15; the oracle fills at 04:01:20 but closes at the next tick 04:01:40.
+        e = self._pending_engine(0, 1, 3227.82, 3228.15, 3207.82, ticket=209)
+        t0 = _ts("2025.05.14", "04:01") + 20
+        e._pre_tick(t0, 3227.66, 3228.17)
+        self.assertIn(209, e.positions)
+        self.assertEqual(e.positions[209]["entry"], 3227.82)
+        self.assertEqual(e.trades, [])
+        e._pre_tick(t0 + 20, 3227.66, 3228.17)
+        self.assertEqual(len(e.trades), 1)
+        self.assertEqual(e.trades[0]["close_time"], t0 + 20)
+        self.assertEqual(e.trades[0]["close_price"], 3228.15)
+        self.assertEqual(e.trades[0]["comment"], "sl")
+
+    def test_buy_fill_through_tp_stays_open_until_next_tick(self):
+        # 2025-05-18 23:10:00 LDN: buy stop 3211.34 fills on a gap tick already through
+        # TP 3236.34; the oracle closes at the next tick 23:10:20, not at the fill.
+        e = self._pending_engine(8, 0, 3211.34, 3205.34, 3236.34, ticket=306)
+        t0 = _ts("2025.05.18", "23:10")
+        e._pre_tick(t0, 3236.40, 3236.91)
+        self.assertIn(306, e.positions)
+        self.assertEqual(e.positions[306]["entry"], 3211.34)
+        self.assertEqual(e.trades, [])
+        e._pre_tick(t0 + 20, 3236.40, 3236.91)
+        self.assertEqual(len(e.trades), 1)
+        self.assertEqual(e.trades[0]["close_time"], t0 + 20)
+        self.assertEqual(e.trades[0]["close_price"], 3236.34)
+        self.assertEqual(e.trades[0]["comment"], "tp")
+
+    def test_position_filled_on_earlier_tick_still_closes_on_the_current_tick(self):
+        e = self._pending_engine(0, 1, 3227.82, 3228.15, 3207.82, ticket=209)
+        t0 = _ts("2025.05.14", "04:01") + 20
+        e._pre_tick(t0, 3227.66, 3228.17)
+        e.positions[209]["open_time"] = t0 - 20
+        e._pre_tick(t0, 3227.66, 3228.18)
+        self.assertEqual([t["close_price"] for t in e.trades], [3228.15])
+
 
 if __name__ == "__main__":
     unittest.main()
