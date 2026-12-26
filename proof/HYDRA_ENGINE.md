@@ -6,7 +6,7 @@ InpTradingMode=0, base preset)** — trade-level and EA-event-level (95/95 trade
 **181/181 entries, 179/181 strict, verdict INCOMPLETE** after the parity3 fixes
 (see "Generalization check" and "parity3 fixes" below). The two strict misses are an
 oracle-report reconstruction swap (GR-DPV/GR-MAJ); the oracle recorder trace itself
-matches the replay 1418/1418 events. A separate 0.80 swap on one window-2 deal is not modelled.
+matches the replay 1418/1418 events. The -$0.80 net gap is now closed by modelled XAUUSD swap accrual (see "Swap accrual" below; engine version hydra-gr-hf-slice-2).
 
 | | MT5 oracle report | Python replay |
 |---|---:|---:|
@@ -37,14 +37,14 @@ sha256 `58b5a22f1dbadab116649132a7e4edc308f18d9947d2327b3b9d3a6819f94d03`; manif
 `proof/results/parity-window-2025-05-08_2025-05-22/manifest.json`. No MT5 is needed to re-run
 parity: the report and manifest are on disk.
 
-| 2025-05-08 → 2025-05-22 | MT5 oracle report | Python replay (after parity3 fixes) |
+| 2025-05-08 → 2025-05-22 | MT5 oracle report | Python replay (after parity3 fixes + swap) |
 |---|---:|---:|
 | trades | 181 | 181 |
-| net profit | +$422.40 | +$421.60 |
-| gross profit / loss | 797.58 / −375.18 | 796.78 / −375.18 |
-| profit factor | 2.13 | 2.12 |
+| net profit | +$422.40 | +$422.40 |
+| gross profit / loss | 797.58 / −375.18 | 797.58 / −375.18 |
+| profit factor | 2.13 | 2.13 |
 | win rate | 62.43 % | 62.43 % |
-| final balance (from $500; report summary) | $922.40 | $921.60 |
+| final balance (from $500; report summary) | $922.40 | $922.40 |
 | open positions at end | 0 | 0 |
 | entries matched (side, open time, open price, volume) | — | **181 / 181 (100 %)** |
 | strict trades matched (above + close time, close price) | — | **179 / 181 (98.90 %)** |
@@ -56,8 +56,8 @@ First divergence in the strict sort (index 100): the GR-DPV / GR-MAJ same-price 
 12:38:40 @ 3203.17 exit to GR-MAJ and 12:39:59 @ 3201.16 to GR-DPV; the replay gives
 GR-DPV 12:38:40 @ 3203.17 and GR-MAJ 12:39:59 @ 3201.16. The oracle's own recorder trace
 (HYDRAW2.csv EXIT events, tickets 159/324) agrees with the replay — the strict misses are
-a report-reconstruction ambiguity, not a replay difference. The remaining −$0.80 net is an
-oracle swap on one GR-MOM deal (see "Remaining window-2 divergences").
+a report-reconstruction ambiguity, not a replay difference. The −$0.80 net gap is closed by
+the modelled swap (see "Swap accrual" below).
 
 `exits_matched_among_entries` in the parity JSON counts close (time, price) pairs only among
 entry-matched trades (174 here; not a separate 100 % claim). The harness
@@ -116,7 +116,7 @@ first divergence was GR-INB BUY 0.02 opened 2025-05-08 20:27:40 @ 3311.17: oracl
   numbers/random comment codes are excluded) via `proof/results/hydra-parity/w2_cmp_events.py`.
   Window-1 events were re-checked after the fixes: 731/731, 0 diffs.
 
-### Remaining window-2 divergences (parity3, not fixed)
+### Remaining window-2 divergence (parity3, not fixed)
 
 * **DPV/MAJ exit attribution (oracle-report reconstruction artifact, not a replay difference).**
   The HTML report has no position ids. `ingest_mt5.reconstruct_trades` pairs each out deal to
@@ -127,14 +127,64 @@ first divergence was GR-INB BUY 0.02 opened 2025-05-08 20:27:40 @ 3311.17: oracl
   closes also match the replay (12:38:40 @ 3203.17, 12:39:59 @ 3201.16). The harness was left
   comparing report-reconstructed trades unchanged, so strict trades stay 179/181 and the
   suite stays INCOMPLETE (all_exact=false).
-* **Swap not modelled (new finding).** Oracle GR-MOM SELL 0.04 opened 2025-05-19 23:31:40
-  closes 2025-05-20 00:20:40 @ 3219.55: deal profit 0.44 + swap **0.80** = net 1.24
-  (raw deal 301; balance 804.98 → 806.22). The replay models price profit only (0.44), which
-  is the whole −$0.80 net difference (421.60 vs 422.40, PF 2.12 vs 2.13, final 921.60 vs
-  922.40). Window 1 has no such swap. The earlier note "No commission/swap in the oracle deals"
-  was wrong for window 2.
 * Strict coverage is measured against report-reconstructed trades; across the two windows
   only the 2 DPV/MAJ trades above are strict misses. Entry coverage is 181/181.
+
+### Swap accrual (added 2026-12-26, engine version hydra-gr-hf-slice-2)
+
+**Actual tester symbol spec.** Read back from terminal-dev2 by a read-only probe EA
+(`proof/results/terminal-dev2/MQL5/Experts/HydraSwapProbe/SwapProbe.mq5`, compiled with
+terminal-dev2 `MetaEditor64.exe`; run 13.7 s on the tester 2025.05.19..20, build 6410).
+Output `proof/results/hydra-parity/swap_probe/swap_spec_xauusd.txt`; cleaned committed copy
+`proof/hydra_xauusd_swap.json`; probe runner/logs in `proof/results/hydra-parity/swap_probe/`.
+
+| property | value |
+|---|---|
+| symbol / server / company / build | XAUUSD / DerivBVI-Server-02 / Deriv (BVI) Ltd. / 6410 (tester) |
+| digits / point / tick_size | 2 / 0.01 / 0.01 |
+| tick_value / tick_value_profit / contract_size | $1.00 per lot-point / $1.00 / 100 oz |
+| swap_mode | **1 = SYMBOL_SWAP_MODE_POINTS** |
+| swap_rollover3days | **3 = Wednesday** (ENUM_DAY_OF_WEEK) |
+| swap_long / swap_short | **−45 points / +20 points per lot per night** |
+
+**Formula** (only mode 1 is implemented; mode 0 = off; any other mode raises a ValueError):
+`swap = rate_points × tick_value × (point / tick_size) × lots × rollover_multiplier`.
+For this symbol point == tick_size, so one point = $1 per lot: SELL 0.04 →
+`+20 × $1 × 0.04 = +$0.80` per night; BUY 0.01 → `−45 × $1 × 0.01 = −$0.45`.
+`rollover_multiplier` is 3 for the rollover whose start day equals `swap_rollover3days`
+(Wednesday→Thursday, per the MQL5 docs: "rolled over from Wednesday to Thursday"), else 1.
+
+**Timing and accounting** (the model, documented assumptions):
+- swap accrues at each server-day boundary (00:00) crossed by the tick stream; a position
+  open before the boundary is charged once per boundary, including each midnight of a
+  multi-day tick gap. A position opened at/after the boundary is not charged that night.
+- accrual is stored on the open position and included in equity (floating swap) before close;
+  the closing deal carries `profit` (price P/L), `swap` and `net_profit = profit + swap`;
+  balance is credited with net. Commission stays 0.
+- In both oracle windows the only overnight trade is the GR-MOM SELL 0.04 above (window 1
+  has none). So the oracle validates the formula for a 1-night SELL only. The long-side sign
+  (−45), the buy-charged side and the Wednesday ×3 multiplier come from the captured symbol
+  spec + MQL5 documentation, not from an observed oracle swap. A same-day open→close is never
+  charged. Treat these as assumptions beyond the single observed point (one swap, one night).
+- **Observed oracle validation.** Raw deals in both reports have exactly one nonzero swap:
+  w2 deal 301, 2025-05-20 00:20:40, GR-MOM SELL 0.04, profit 0.44 + swap 0.80, balance
+  806.22; commission is 0 in both windows. Replay now matches that trade: price profit 0.44,
+  swap 0.80, net 1.24, balance_after 806.22. Window-2 totals: net 422.40 (oracle 422.40),
+  gross profit/loss 797.58 / −375.18, PF 2.13, win rate 62.43%, final balance 922.40;
+  entries 181/181 (volumes unchanged → equity-based sizing unaffected), strict 179/181 (tie).
+  Window 1: 95/95, net 69.37, no swap trades (EXACT_PARITY unchanged).
+- **Opt-in design.** Bare engine default is still price-only: `run_backtest(cfg, bars)` and
+  `HydraEngine(cfg, bars)` return the old numbers (window 2: 421.60). A spec is passed via
+  `run_backtest(..., swap=spec)`/`HydraEngine(..., swap=spec)` or `config["swap"]`.
+  `python -m proof.hydra_parity` and `proof.hydra_parity_suite` default to the captured spec
+  (`--no-swap` or `run_parity(..., swap_spec=None)` gives the old price-only run).
+  `proof.altered_history` and `proof.late_fill` CLIs attach the spec by default (`--no-swap`
+  disables) and record it as `swap_spec` in their evidence; library calls with a plain config
+  stay price-only. Engine CLI: `python -m proof.hydra_engine ... --swap-spec proof/hydra_xauusd_swap.json`.
+- Tests: `tests/proof/test_hydra_swap.py` (13 tests: spec values, per-night points cash,
+  long/short signs, midnight accrual + equity inclusion, Wednesday×3, gap midnights, window-1
+  unaffected, window-2 +0.80 → 422.40, parity harness default). TDD logs:
+  `proof/results/hydra-parity/swap_red.log`, `swap_green1..3.log`.
 
 ## Important: the oracle was produced by an older EA build than `src` HEAD
 
@@ -168,6 +218,9 @@ the changed rules is a separate task (the two builds are not expected to match).
 | `tests/proof/test_hydra_engine.py` | tick path / quote convention, preset geometry, sizing, session rules, short-replay determinism, window-2 virtual-trail regressions. |
 | `tests/proof/test_hydra_parity.py` | metric formulas, match/mismatch/missing-trade reporting, real report parse (95 trades), **end-to-end exact-parity regression**. |
 | `tests/proof/test_hydra_parity_suite.py` | aggregate pass/fail logic (a non-exact window is never hidden). |
+| `proof/hydra_xauusd_swap.json` | captured terminal-dev2 XAUUSD symbol swap spec (DerivBVI-Server-02, build 6410, points mode −45/+20, rollover Wednesday). |
+| `proof/results/hydra-parity/swap_probe/` | read-only probe EA run: `swap_spec_xauusd.txt`, runner/logs (gitignored). |
+| `tests/proof/test_hydra_swap.py` | swap tests: spec, points cash, midnight accrual/triple Wednesday, window-1 unchanged, window-2 +0.80 → 422.40. |
 | `proof/results/hydra-parity/parity.json` | evidence (gitignored), regenerated by the command below. |
 | `proof/results/hydra-parity/suite/parity_suite.json` | two-window aggregate evidence (gitignored); per-window payloads in `suite/<id>/parity.json`. |
 
@@ -182,20 +235,31 @@ python -m proof.hydra_parity
 python -m proof.hydra_engine --preset tests/proof/fixtures/HYDRA_Rebuild_Mode0_HighFrequency_orig0652.set `
   --bars-dir ..\..\hydra-breakout-scalper\_data --from 2025-05-01 --to 2025-05-08 --out proof\results\hydra-parity\engine.json
 
-# both saved windows (original exact + window 2 partial); no MT5 needed
+# both saved windows (original exact + window 2: entries/events exact, net exact, strict 179/181 tie); no MT5 needed
 python -X utf8 -m proof.hydra_parity_suite
+# price-only old behaviour:
+python -X utf8 -m proof.hydra_parity_suite --no-swap
+# engine CLI with the captured symbol swap spec:
+python -X utf8 -m proof.hydra_engine --preset tests/proof/fixtures/HYDRA_Rebuild_Mode0_HighFrequency_orig0652.set --bars-dir ..\..\hydra-breakout-scalper\_data --from 2025-05-08 --to 2025-05-22 --swap-spec proof\hydra_xauusd_swap.json --out proof\results\hydra-parity\engine_swap.json
 
 # tests
 python -X utf8 -m unittest tests.proof.test_hydra_engine tests.proof.test_hydra_parity -v
 python -X utf8 -m unittest discover -s tests/proof -p "test_*.py" -v
 ```
 
-Measured on 2026-12-26 after the parity3 fixes: `tests.proof.test_hydra_engine` +
-`test_hydra_parity` + `test_hydra_parity_suite` 29/29 OK in ~16 s
-(`parity3-hydra-tests.log`); full `tests/proof` suite **140/140 OK** in ~77 s
-(`parity3-all-proof-tests.log`). `python -X utf8 -m proof.hydra_parity_suite` exits **1**:
+Measured on 2026-12-26 after the parity3 fixes + swap accrual (engine `hydra-gr-hf-slice-2`):
+`tests.proof.test_hydra_swap` **13/13 OK** (`swap_green3.log`); full `tests/proof` suite
+**153/153 OK** in 308.9 s (run alongside the 4-worker altered-history rerun;
+`swap_all_proof_tests.log`). `python -X utf8 -m proof.hydra_parity_suite` exits **1**:
 window 1 EXACT_PARITY 95/95 strict; window 2 INCOMPLETE 181 trades, 181/181 entries,
-179/181 strict (`parity3-suite-final.log`; suite JSON under `proof/results/hydra-parity/suite/`).
+179/181 strict, all summary metrics equal to the oracle including net **422.40**
+(`swap_suite.log`; suite JSON under `proof/results/hydra-parity/suite/`). Dependent evidence
+rerun with the captured swap spec: altered-history 100 paths, seed 20261226, workers 4 →
+**92/100 profitable** (price-only was 93), worst −130.51, median 144.20, best 886.49
+(`proof/results/hydra-altered-history/altered_evidence.json`, `altered_run.log`); late-fill →
+PASS, numbers identical to price-only (43.42 / 46.02 / 41.47; base 69.37)
+(`proof/results/hydra-late-fill/late_fill_evidence.json`). Bar benchmark untouched (does not
+use this engine).
 
 Default paths in `hydra_parity.py`: report
 `proof/results/smoke-2025-05-01_2025-05-08/reports/base.htm`, preset
@@ -234,6 +298,9 @@ Default paths in `hydra_parity.py`: report
   15:00–16:00 news shield (pull pendings, close open trades), Friday pull;
   broker "market closed" rejections.
 * `TradingAllowed` and `SpreadOK` gates (spread 0.50 ≤ 80).
+* Optional XAUUSD swap accrual from a captured symbol-spec JSON (swap_mode points,
+  swap_long −45 / swap_short +20 per lot-night, Wednesday ×3 rollover; default off = old
+  price-only parity behaviour; see "Swap accrual").
 
 ### MT5 execution details that had to be derived from the trace (worth knowing)
 
@@ -267,8 +334,8 @@ recorder trace (`InpRecordData=true` copy of the base INI; CSV saved at
    the EA request tick was 15:00:00 (price/P&L identical). That 5 s is applied to
    EA market closes only; SL/TP exits use the tick time.
 7. Commission is 0 in both windows. Window 1 has no swap; window 2's GR-MOM
-   2025-05-19 23:31:40 → 2025-05-20 00:20:40 deal carries swap +0.80 (not modelled; see
-   "Remaining window-2 divergences").
+   2025-05-19 23:31:40 → 2025-05-20 00:20:40 deal carries swap +0.80 (modelled; see
+   "Swap accrual").
 8. Trailing `PositionModify` / virtual `PositionClose` calls during the closed session
    (hour 22, 23:00–23:04) are rejected; the EA keeps the old broker SL, keeps updating
    `logicalSL`, retries the close each tick, and closes at the first reopen tick's market

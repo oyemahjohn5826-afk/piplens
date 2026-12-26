@@ -26,6 +26,7 @@ if str(APP_ROOT) not in sys.path:
 from proof.hydra_engine import (  # noqa: E402
     build_config_from_set,
     load_bars,
+    load_swap_spec,
     run_backtest,
     _ts,
 )
@@ -35,6 +36,7 @@ ORACLE_REPORT = "proof/results/smoke-2025-05-01_2025-05-08/reports/base.htm"
 DEFAULT_PRESET = "tests/proof/fixtures/HYDRA_Rebuild_Mode0_HighFrequency_orig0652.set"
 DEFAULT_WINDOW = ("2025-05-01", "2025-05-08")
 DEFAULT_OUT = "proof/results/hydra-parity/parity.json"
+_DEFAULT_SWAP = object()   # parity harness default: apply the captured XAUUSD spec
 
 
 # ---------------------------------------------------------------------------
@@ -183,13 +185,16 @@ def compare_trades(simulated: list[dict[str, Any]], oracle: list[dict[str, Any]]
 # ---------------------------------------------------------------------------
 def run_parity(report_path: Path | str, preset_path: Path | str, bars_dir: Path | str,
                start_date: str = DEFAULT_WINDOW[0], end_date: str = DEFAULT_WINDOW[1],
-               out_path: Path | str | None = None, seed: int = 1) -> dict[str, Any]:
+               out_path: Path | str | None = None, seed: int = 1,
+               swap_spec: Any = _DEFAULT_SWAP) -> dict[str, Any]:
     report_path, preset_path, bars_dir = Path(report_path), Path(preset_path), Path(bars_dir)
     start = _ts(start_date.replace("-", "."))
     end = _ts(end_date.replace("-", "."))
     cfg = build_config_from_set(preset_path, start, end, seed)
     bars = load_bars(bars_dir)
-    backtest = run_backtest(cfg, bars)
+    if swap_spec is _DEFAULT_SWAP:
+        swap_spec = load_swap_spec()
+    backtest = run_backtest(cfg, bars, swap=swap_spec)
 
     oracle_trades, oracle_meta = load_oracle_trades(report_path)
     cmp = compare_trades(backtest["trades"], oracle_trades)
@@ -220,6 +225,7 @@ def run_parity(report_path: Path | str, preset_path: Path | str, bars_dir: Path 
             "reconstruct": oracle_meta.get("reconstruct"),
         },
         "engine_metrics": backtest["metrics"],
+        "swap_spec": swap_spec,
         "engine_open_positions": len(backtest.get("open_trades", [])),
         "comparison": cmp,
         "verdict": cmp["verdict"],
@@ -248,8 +254,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--to", dest="end", default=DEFAULT_WINDOW[1])
     ap.add_argument("--out", default=None)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--no-swap", action="store_true",
+                    help="price-only replay (old behaviour; ignores the captured swap spec)")
     a = ap.parse_args(argv)
-    payload = run_parity(a.report, a.preset, a.bars_dir, a.start, a.end, a.out, a.seed)
+    swap_spec = None if a.no_swap else _DEFAULT_SWAP
+    payload = run_parity(a.report, a.preset, a.bars_dir, a.start, a.end, a.out, a.seed, swap_spec)
     c = payload["comparison"]
     print(json.dumps({
         "verdict": payload["verdict"],

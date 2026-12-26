@@ -24,6 +24,7 @@ every price from the bar arrays.
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import math
 import random
 import time as _time
@@ -115,6 +116,38 @@ def _hms(ts: int) -> tuple[int, int, int]:
 
 def _parse_bool(v: Any) -> bool:
     return str(v).strip().lower() in ("true", "1", "yes")
+
+
+# ---------------------------------------------------------------------------
+# Symbol swap spec (captured from the terminal-dev2 tester, see
+# proof/hydra_xauusd_swap.json and proof/results/hydra-parity/swap_probe/).
+# Default behaviour stays price-only: a spec must be passed explicitly.
+# ---------------------------------------------------------------------------
+DEFAULT_SWAP_SPEC = Path(__file__).with_name("hydra_xauusd_swap.json")
+
+
+def load_swap_spec(path: Path | str | None = None) -> dict[str, Any]:
+    """Load the recorded XAUUSD symbol swap settings (JSON)."""
+    return json.loads(Path(path or DEFAULT_SWAP_SPEC).read_text(encoding="utf-8"))
+
+
+def _swap_cash(spec: dict[str, Any], side: int, volume: float) -> float:
+    """One-night swap in account currency for a position under ``spec``.
+
+    ``side`` 0=buy (uses swap_long), 1=sell (uses swap_short).
+    SYMBOL_SWAP_MODE_POINTS (1) is the only enabled mode captured for this
+    tester: points * tick_value * (point / tick_size) * lots.  Mode 0 is
+    disabled; any other mode raises instead of being silently ignored.
+    """
+    mode = int(spec.get("swap_mode", 0))
+    if mode == 0:
+        return 0.0
+    if mode != 1:
+        raise ValueError(
+            f"unsupported swap mode {mode}: only 0 (disabled) and 1 (points) are implemented")
+    rate = float(spec["swap_long"] if side == 0 else spec["swap_short"])
+    return (rate * float(spec["tick_value"])
+            * (float(spec["point"]) / float(spec["tick_size"])) * float(volume))
 
 
 # ---------------------------------------------------------------------------
@@ -228,12 +261,20 @@ class Pivot:
 # ---------------------------------------------------------------------------
 class HydraEngine:
     def __init__(self, config: dict[str, Any], bars: dict[str, dict[str, np.ndarray]],
-                 fill_latency_bars: int = 0) -> None:
+                 fill_latency_bars: int = 0,
+                 swap: dict[str, Any] | None = None) -> None:
         if (isinstance(fill_latency_bars, bool)
                 or not isinstance(fill_latency_bars, (int, np.integer))
                 or int(fill_latency_bars) < 0):
             raise ValueError(f"fill_latency_bars must be a non-negative integer, got {fill_latency_bars!r}")
         self.fill_latency_bars = int(fill_latency_bars)
+        if swap is None:
+            swap = config.get("swap")
+        if swap is not None and int(swap.get("swap_mode", 0)) not in (0, 1):
+            raise ValueError(f"unsupported swap mode {swap.get('swap_mode')}: "
+                             "only 0 (disabled) and 1 (points) are implemented")
+        self.swap = swap
+        self._swap_day: int | None = None
         self.cfg = config
         self.bars = bars
         self.start = int(config["start"])
@@ -506,6 +547,7 @@ class HydraEngine:
                 eq += (bid - pos["entry"]) * pos["vol"] * CONTRACT
             else:
                 eq += (pos["entry"] - ask) * pos["vol"] * CONTRACT
+            eq += pos.get("swap", 0.0)
         return eq
 
     def _calc_volume(self, sid: int, sl_dist: float, bid: float, ask: float) -> float:
@@ -602,8 +644,39 @@ class HydraEngine:
             "ticket": ticket, "strategy": self.ghosts[sid]["label"], "sid": sid, "side": side,
             "volume": round(vol, 2), "open_price": entry, "open_time": now,
             "entry_comment": comment, "close_time": None, "close_price": None,
-            "profit": 0.0, "balance_after": None, "comment": "", "exit_reason": "",
+            "profit": 0.0, "swap": 0.0, "balance_after": None, "comment": "", "exit_reason": "",
         }
+
+    def _accrue_swap(self, now: int) -> None:
+        """Charge symbol swap at each server-day (00:00) boundary crossed.
+
+        A position is charged when it is open before the boundary.  The
+        rollover named by SYMBOL_SWAP_ROLLOVER3DAYS is the day the rollover
+        starts (docs: "rolled over from Wednesday to Thursday" for Wednesday),
+        i.e. the boundary's previous day.  A tick gap across several days
+        charges each missed midnight.  Accrual is stored on the open position
+        and in equity (floating), and settled in the closing deal.
+        """
+        spec = getattr(self, "swap", None)
+        if spec is None:
+            return
+        day = now // 86400
+        prev = getattr(self, "_swap_day", None)
+        self._swap_day = day
+        if prev is None or day <= prev:
+            return
+        roll3 = int(spec.get("swap_rollover3days", -1))
+        for d in range(prev + 1, day + 1):
+            midnight = d * 86400
+            mult = 3 if _dow(midnight - 1) == roll3 else 1
+            for ticket, pos in self.positions.items():
+                if pos["open_time"] >= midnight:
+                    continue
+                amount = _swap_cash(spec, pos["side"], pos["vol"]) * mult
+                pos["swap"] = pos.get("swap", 0.0) + amount
+                tr = self._live_trades.get(ticket)
+                if tr is not None:
+                    tr["swap"] = tr.get("swap", 0.0) + amount
 
     def _close_position(self, ticket: int, price: float, now: int, reason: str,
                         stamp: int | None = None) -> None:
@@ -612,11 +685,14 @@ class HydraEngine:
         side, entry, vol = pos["side"], pos["entry"], pos["vol"]
         raw = ((price - entry) if side == 0 else (entry - price)) * vol * CONTRACT
         profit = round(raw + 1e-9, 2)
-        self.balance = round(self.balance + profit, 2)
+        swap = round(tr.get("swap", 0.0) + 1e-9, 2)
+        net = round(profit + swap, 2)
+        self.balance = round(self.balance + net, 2)
         close_ts = now if stamp is None else stamp
         tr["close_time"], tr["close_price"] = close_ts, price
         tr["profit"] = profit
-        tr["net_profit"] = profit
+        tr["swap"] = swap
+        tr["net_profit"] = net
         tr["balance_after"] = self.balance
         tr["comment"] = reason
         tr["exit_reason"] = {"sl": "Stop Loss", "tp": "Take Profit"}.get(reason, reason)
@@ -1252,6 +1328,7 @@ class HydraEngine:
 
     # ---- tick -------------------------------------------------------------
     def _pre_tick(self, now: int, bid: float, ask: float) -> None:
+        self._accrue_swap(now)
         # The tester's server does not trigger orders/positions while the session is closed.
         if self._market_closed(now):
             return
@@ -1387,7 +1464,8 @@ class HydraEngine:
                 "open_price": round(tr["open_price"], 2),
                 "close_price": round(tr["close_price"], 2),
                 "profit": tr["profit"],
-                "net_profit": tr["profit"],
+                "swap": tr.get("swap", 0.0),
+                "net_profit": tr["net_profit"],
                 "balance_after": tr["balance_after"],
                 "ticket": tr["ticket"],
                 "strategy": tr["strategy"],
@@ -1405,7 +1483,7 @@ class HydraEngine:
         wins = sum(1 for t in rows if t["net_profit"] > 0)
         res = {
             "engine": "proof.hydra_engine",
-            "engine_version": "hydra-gr-hf-slice-1",
+            "engine_version": "hydra-gr-hf-slice-2",
             "source_commit": "13f9f68",
             "oracle_expert_sha256": "16440e9f903f3e4241eb3c8fdbdfca506c1c7e3dbb2114a4ce19596a2f65bf3c",
             "status": "incomplete",
@@ -1449,13 +1527,14 @@ def _tick_quotes(o: float, h: float, l: float, c: float) -> list[tuple[int, floa
 
 
 def run_backtest(config: dict[str, Any], bars: dict[str, dict[str, np.ndarray]],
-                 fill_latency_bars: int = 0) -> dict[str, Any]:
+                 fill_latency_bars: int = 0,
+                 swap: dict[str, Any] | None = None) -> dict[str, Any]:
     """Deterministic pure-Python replay.  ``config`` from build_config/build_config_from_set.
 
     ``fill_latency_bars`` (default 0 = exact parity behaviour): entry-fill latency mode,
     see ``proof.late_fill``.  Exits are not delayed in that mode.
     """
-    return HydraEngine(config, bars, fill_latency_bars=fill_latency_bars).run()
+    return HydraEngine(config, bars, fill_latency_bars=fill_latency_bars, swap=swap).run()
 
 # ---------------------------------------------------------------------------
 # CLI
@@ -1471,12 +1550,14 @@ def main(argv: Iterable[str] | None = None) -> int:
     ap.add_argument("--to", dest="end", required=True, help="YYYY-MM-DD (exclusive)")
     ap.add_argument("--out", default=None)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--swap-spec", default=None,
+                    help="optional symbol swap JSON (default: price-only, no swap)")
     a = ap.parse_args(list(argv) if argv is not None else None)
     start = _ts(a.start.replace("-", "."))
     end = _ts(a.end.replace("-", "."))
     cfg = build_config_from_set(a.preset, start, end, a.seed)
     bars = load_bars(a.bars_dir)
-    res = run_backtest(cfg, bars)
+    res = run_backtest(cfg, bars, swap=(load_swap_spec(a.swap_spec) if a.swap_spec else None))
     if a.out:
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
         payload = {k: v for k, v in res.items() if k != "events"}

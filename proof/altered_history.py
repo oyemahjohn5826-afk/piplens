@@ -54,7 +54,7 @@ APP_ROOT = Path(__file__).resolve().parents[1]
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
-from proof.hydra_engine import _ts, build_config_from_set, load_bars, run_backtest  # noqa: E402
+from proof.hydra_engine import _ts, build_config_from_set, load_bars, load_swap_spec, run_backtest  # noqa: E402
 from proof.util import atomic_write_json, sha256_file, utc_now  # noqa: E402
 
 SCHEMA = "piplens.proof.altered_history/1"
@@ -530,6 +530,7 @@ def run_altered_history(config: dict[str, Any], bars: dict[str, dict[str, np.nda
         },
         "seed": seed,
         "paths": paths,
+        "swap_spec": config.get("swap"),
         "alteration": alteration,
         "base_metrics": base_metrics,
         "max_drawdown_basis": (
@@ -562,6 +563,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default=str(APP_ROOT / DEFAULT_OUT), help="evidence JSON path")
     ap.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
                     help="worker processes (1 = in-process)")
+    ap.add_argument("--no-swap", action="store_true",
+                    help="price-only replay without the captured XAUUSD swap spec")
     ap.add_argument("--required-profitable-pct", type=float, default=100.0)
     ap.add_argument("--block-mean-bars", type=float, default=DEFAULT_BLOCK_MEAN_BARS)
     a = ap.parse_args(argv)
@@ -570,9 +573,12 @@ def main(argv: list[str] | None = None) -> int:
         start = _ts(a.start.replace("-", "."))
         end = _ts(a.end.replace("-", "."))
         cfg = build_config_from_set(a.config, start, end, a.seed)
+        if not a.no_swap:
+            cfg["swap"] = load_swap_spec()
         bars = load_bars(a.bars_dir)
         print(f"HYDRA altered-history: {a.paths} paths, seed {a.seed}, window "
-              f"{a.start}..{a.end} (end exclusive), workers {a.workers}", flush=True)
+              f"{a.start}..{a.end} (end exclusive), workers {a.workers}, "
+              f"swap={'off' if a.no_swap else 'xauusd-points'}", flush=True)
 
         def progress(row: dict[str, Any]) -> None:
             pf = "n/a" if row["profit_factor"] is None else f"{row['profit_factor']:.2f}"

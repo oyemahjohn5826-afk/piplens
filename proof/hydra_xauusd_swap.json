@@ -1,0 +1,21 @@
+{
+  "schema": "hydra-symbol-swap/1",
+  "symbol": "XAUUSD",
+  "server": "DerivBVI-Server-02",
+  "company": "Deriv (BVI) Ltd.",
+  "terminal_build": 6410,
+  "captured_by": "proof/results/terminal-dev2/MQL5/Experts/HydraSwapProbe/SwapProbe.mq5 in the Strategy Tester (read-only probe; OnTick empty)",
+  "captured_report": "proof/results/hydra-parity/swap_probe/swap_spec_xauusd.txt",
+  "swap_mode": 1,
+  "swap_mode_name": "SYMBOL_SWAP_MODE_POINTS",
+  "swap_rollover3days": 3,
+  "swap_rollover3days_name": "SYMBOL_SWAP_ROLLOVER3DAYS = Wednesday (ENUM_DAY_OF_WEEK 3)",
+  "swap_long": -45.0,
+  "swap_short": 20.0,
+  "point": 0.01,
+  "digits": 2,
+  "tick_size": 0.01,
+  "tick_value": 1.0,
+  "contract_size": 100.0,
+  "currency": "USD"
+}

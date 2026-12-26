@@ -392,14 +392,28 @@ engine path of the HYDRA rebuild build the smoke oracle ran (source commit
 `proof/hydra_parity.py` compares it with the real MT5 report using the same
 `ingest_mt5` parser as the worker: **95/95 trades strict-matched, net +$69.37,
 PF 1.32, final $569.37 — EXACT_PARITY** on 2025-05-01..2025-05-08. The EA recorder
-trace (731 events) is reproduced exactly as well. Details, commands, the list of
-empirically derived tester rules and what is NOT implemented (SONIC, LF, DYNAMIC,
-other windows): [`HYDRA_ENGINE.md`](HYDRA_ENGINE.md).
+trace (731 events) is reproduced exactly as well. The fresh window 2025-05-08..2025-05-22 is
+**181/181 entries, 1418/1418 recorder events, 179/181 strict** (the two strict misses are the
+known HTML-report reconstruction tie, not a replay difference). With **XAUUSD swap accrual**
+added (engine `hydra-gr-hf-slice-2`) its net also matches the oracle: **+$422.40, gross
+797.58, PF 2.13, win rate 62.43%, final $922.40** (was 421.60 price-only). Swap comes from the
+real terminal-dev2 XAUUSD symbol spec read back by a read-only probe EA: swap_mode=1 (points),
+swap_long −45 / swap_short +20 points per lot-night, swap_rollover3days=3 (Wednesday),
+point=tick_size=0.01, tick_value=$1.00 per lot-point. The one overnight oracle trade (w2 deal
+301, GR-MOM SELL 0.04, profit 0.44 + swap 0.80 = 1.24) is reproduced as `profit=0.44,
+swap=0.80, net_profit=1.24, balance_after=806.22`. Spec: `proof/hydra_xauusd_swap.json`;
+probe evidence: `proof/results/hydra-parity/swap_probe/`. Default engine behaviour stays
+price-only; the parity harness and the altered-history / late-fill CLIs attach the captured
+spec (`--no-swap` gives the old price-only run). Only the one-night SELL is oracle-observed;
+the long-side sign and Wednesday×3 rollover come from the symbol spec + MQL5 docs. Details,
+commands, assumptions and what is NOT implemented (SONIC, LF, DYNAMIC, other windows):
+[`HYDRA_ENGINE.md`](HYDRA_ENGINE.md).
 
 Run: `python -m proof.hydra_parity` (gitignored evidence in
 `proof/results/hydra-parity/parity.json`); tests in
-`tests/proof/test_hydra_engine.py` and `tests/proof/test_hydra_parity.py`.
-This section only documents the harness; it does not change the worker/UI.
+`tests/proof/test_hydra_engine.py`, `tests/proof/test_hydra_parity.py` and
+`tests/proof/test_hydra_swap.py` (13 swap tests). This section only documents the harness;
+it does not change the worker/UI.
 
 ## Altered-history replay stress (`proof/altered_history.py`, 2026-12-26)
 
@@ -440,14 +454,19 @@ python -X utf8 -m proof.altered_history `
 | window (end exclusive) | 2025-05-01 .. 2025-05-08, 6,872 M1 bars |
 | base (untouched bars) | 95 trades, net +$69.37, PF 1.32, win rate 49.47%, final $569.37 |
 | altered paths | 100 distinct (base excluded), seed 20261226 |
-| profitable paths (net > 0) | **93 / 100 (93.00%)** |
-| net worst / median / best | **−$129.61 / +$145.49 / +$922.23** |
-| gate at `required_profitable_pct = 100` | **FAIL** (7 losing paths) |
-| runtime | 310.9 s (4 workers; wall 311.6 s) |
+| profitable paths (net > 0) | **92 / 100 (92.00%)** |
+| net worst / median / best | **−$130.51 / +$144.20 / +$886.49** |
+| gate at `required_profitable_pct = 100` | **FAIL** (8 losing paths) |
+| runtime | 367.4 s (4 workers) |
 
-The seven non-profitable paths are 16, 22, 25, 29, 30, 31 and 51 (nets −106.79,
-−106.05, −50.03, −43.80, −114.86, −129.61, −45.08). At the default 100% gate the
-proof does **not** pass; a 93% threshold would pass (`--required-profitable-pct 93`).
+The eight non-profitable paths are 16, 22, 25, 29, 30, 31, 51 and 75 (nets −106.59,
+−106.05, −52.65, −43.80, −110.66, −130.51, −45.03, −1.48). At the default 100% gate the
+proof does **not** pass; a 92% threshold would pass (`--required-profitable-pct 92`).
+These are the 2026-12-26 **swap-enabled** rerun numbers (same 100 paths, seed 20261226,
+workers 4; the CLI now attaches the captured XAUUSD swap spec and the evidence records it
+as `swap_spec`; the altered paths can hold positions across 00:00). The previous price-only
+run was 93/100 profitable, worst −129.61, median +145.49, best +922.23. The base window
+has no overnight trade, so base metrics are unchanged (95 trades, +69.37).
 
 **Evidence (`piplens.proof.altered_history/1`).** Includes engine/preset/bar-file
 SHA-256s, window, seed, method details, base metrics, all 100 `path_results` (trades,
@@ -488,7 +507,9 @@ gap/through fill. If the trigger first holds later, it fills at the pending trig
 (the parity engine's stop-fill convention). SL/TP exits and trailing are **not** delayed;
 after the actual fill the unchanged engine manages the position. Spread/cost is the parity
 model (bid = bar - 0.01, ask = bar + 0.50, 51-point effective spread); no synthetic slippage
-is added and commission/swap were not in the oracle. Orders cancelled while still ineligible
+is added; commission was 0 in both oracle windows and the CLI now attaches the captured
+XAUUSD swap spec (recorded as `swap_spec`; the window-1 numbers are unchanged because no
+trade crosses 00:00). Orders cancelled while still ineligible
 are `missed_before_eligible` and excluded from P&L. `rejected_at_placement` counts the
 engine's usual price/session rejections (base run: 1363 of them too), not a latency cost.
 Every accepted pending order is accounted as filled, cancelled while ineligible, cancelled
@@ -517,7 +538,7 @@ python -X utf8 -m proof.late_fill `
 Accounting for delays 1/2/3 bars: pending orders placed 213/212/208; missed while ineligible
 0/0/0; cancelled after eligibility without fill 97/97/97; still unfilled at end 20/20/20;
 placement rejections 1363/1364/1364 (base 1363); open positions at end 0/0/0. Gross
-profit/loss: 268.44/−225.02, 259.70/−213.68, 268.11/−226.64. Runtime 18.4 s with 4 workers.
+profit/loss: 268.44/−225.02, 259.70/−213.68, 268.11/−226.64. Runtime 19.8 s with 4 workers (swap-spec rerun; same numbers as the price-only run).
 
 **Gate outcome: PASS.** The zero-latency base equals the MT5 oracle reference (95 trades,
 net 69.37, PF 1.32, 49.47% win, 569.37 final, 0 open) and all three delays net > 0. This is

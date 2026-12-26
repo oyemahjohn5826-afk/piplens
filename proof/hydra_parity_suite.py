@@ -45,6 +45,7 @@ def summarise_window(window_id: str, from_date: str, to_date: str,
         "to_date": to_date,
         "report": payload["oracle"]["report"],
         "report_sha256": payload["oracle"]["report_sha256"],
+        "swap_spec": payload.get("swap_spec"),
         "verdict": payload["verdict"],
         "exact": payload["verdict"] == "EXACT_PARITY",
         "oracle_trades": c["oracle_trades"],
@@ -92,12 +93,17 @@ def main(argv: list[str] | None = None) -> int:
                     default=str(APP_ROOT.parent.parent / "hydra-breakout-scalper" / "_data"))
     ap.add_argument("--out-dir", default=str(APP_ROOT / DEFAULT_OUT_DIR))
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--no-swap", action="store_true",
+                    help="price-only replay (old behaviour; ignores the captured swap spec)")
     a = ap.parse_args(argv)
     missing = [w["report"] for w in WINDOWS if not (APP_ROOT / w["report"]).is_file()]
     if missing:
         print("missing oracle report(s): " + ", ".join(missing), file=sys.stderr)
         return 2
-    agg = run_suite(list(WINDOWS), a.preset, a.bars_dir, a.out_dir, a.seed)
+    runner = run_parity
+    if a.no_swap:
+        runner = lambda *args: run_parity(*args, swap_spec=None)
+    agg = run_suite(list(WINDOWS), a.preset, a.bars_dir, a.out_dir, a.seed, runner=runner)
     print(json.dumps({
         "all_exact": agg["all_exact"],
         "exact_windows": agg["exact_windows"],

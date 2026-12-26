@@ -42,7 +42,7 @@ if str(APP_ROOT) not in sys.path:
 
 from proof.altered_history import _window_arrays, max_drawdown, m1_fingerprint  # noqa: E402
 from proof.hydra_engine import (  # noqa: E402
-    HydraEngine, _ts, build_config_from_set, load_bars, run_backtest,
+    HydraEngine, _ts, build_config_from_set, load_bars, load_swap_spec, run_backtest,
 )
 from proof.util import atomic_write_json, sha256_file, utc_now  # noqa: E402
 
@@ -322,8 +322,9 @@ def run_late_fill_suite(config: dict[str, Any], bars: dict[str, dict[str, np.nda
             "orders are missed fills and contribute no P&L."),
         "spread": (
             "same as the parity engine: bid = bar value - 0.01, ask = bar value + 0.50 (51-point "
-            "effective spread); no synthetic cost is subtracted and no extra slippage/commission/swap "
-            "is added (the oracle had none)."),
+            "effective spread); no extra slippage/commission is added. Symbol swap accrual is "
+            "off by default in the library and enabled by the CLI from the captured XAUUSD spec "
+            "(swap_spec in the evidence); commission was zero in both oracle windows."),
         "counters": {
             "pending_orders_placed": "accepted pending stop orders (including re-arms)",
             "filled_orders": "pending orders that became positions",
@@ -401,6 +402,7 @@ def run_late_fill_suite(config: dict[str, Any], bars: dict[str, dict[str, np.nda
             "start_epoch": start, "end_epoch": end, "end_exclusive": True,
         },
         "delays": delays_list,
+        "swap_spec": config.get("swap"),
         "latency_model": latency_model,
         "max_drawdown_basis": (
             "closed-trade balance curve: initial deposit then each trade's balance_after in "
@@ -508,6 +510,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default=str(APP_ROOT / DEFAULT_OUT), help="evidence JSON path")
     ap.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
                     help="worker processes (1 = in-process)")
+    ap.add_argument("--no-swap", action="store_true",
+                    help="price-only replay without the captured XAUUSD swap spec")
     a = ap.parse_args(argv)
 
     try:
@@ -515,9 +519,12 @@ def main(argv: list[str] | None = None) -> int:
         start = _ts(a.start.replace("-", "."))
         end = _ts(a.end.replace("-", "."))
         cfg = build_config_from_set(a.config, start, end, 1)
+        if not a.no_swap:
+            cfg["swap"] = load_swap_spec()
         bars = load_bars(a.bars_dir)
         print(f"HYDRA late-fill: delays {delays} M1 bars, window {a.start}..{a.end} "
-              f"(end exclusive), workers {a.workers}", flush=True)
+              f"(end exclusive), workers {a.workers}, "
+              f"swap={'off' if a.no_swap else 'xauusd-points'}", flush=True)
 
         def progress(row: dict[str, Any]) -> None:
             pf = "n/a" if row["profit_factor"] is None else f"{row['profit_factor']:.2f}"
