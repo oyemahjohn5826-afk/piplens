@@ -10,7 +10,11 @@ import { RunPayload, compactMoney, fmt, money, apiGet, STATIC_MODE } from '../li
 import { isUploadedId } from '../engine/uploadStore'
 import { Metric } from './ui'
 import ProofEvidence, { ProofRowsTable } from './ProofEvidence'
-import { applyProofGate, deriveProofGate, loadStoredProof, type ProofManifest, type ProofRow } from '../proofModel'
+import BarProofEvidence from './BarProofEvidence'
+import {
+  applyBarGate, applyProofGate, deriveBarGate, deriveProofGate, loadStoredBarProof, loadStoredProof,
+  type BarBenchmark, type ProofManifest, type ProofRow,
+} from '../proofModel'
 
 type GateStatus = 'pass' | 'fail' | 'insufficient'
 type GateFormat = 'money' | 'percent' | 'ratio' | 'integer' | 'number' | 'text' | 'date'
@@ -61,6 +65,9 @@ type VettingGate = {
   proof_rows?: ProofRow[]
   proof_window_mismatch?: boolean
   proof_mismatch_message?: string
+  bar_proof_mode?: boolean
+  bar_proof_window_mismatch?: boolean
+  bar_proof_mismatch_message?: string
 }
 type VettingReport = {
   version: string
@@ -165,18 +172,21 @@ function markerBin(bins: HistBin[], value: number | null | undefined): string | 
   return hit?.bin ?? null
 }
 
-function SampleHistogram({ title, subtitle, samples, marker, markerLabel, footer }: {
+function SampleHistogram({ title, subtitle, samples, marker, markerLabel, footer, valueKind = 'money', chip = 'Report-only sample' }: {
   title: string; subtitle: string; samples: number[]; marker?: number | null; markerLabel: string; footer: string
+  valueKind?: 'money' | 'return'; chip?: string
 }) {
   const bins = useMemo(() => binSamples(samples), [samples])
   const marked = markerBin(bins, marker)
+  const valueFormatter = valueKind === 'return' ? (v: number) => fmt(v, 3) : compactMoney
+  const valueNoun = valueKind === 'return' ? 'Return' : 'Net'
   return <div className="card vet-chart">
     <div className="flex flex-wrap items-start justify-between gap-2">
       <div>
         <div className="font-bold text-[13px] text-slate-800">{title}</div>
         <div className="text-[10px] text-slate-500 mt-0.5 leading-snug">{subtitle}</div>
       </div>
-      <span className="tag-chip">Report-only sample</span>
+      <span className="tag-chip">{chip}</span>
     </div>
     {bins.length ? <div className="vet-chart-canvas" role="img" aria-label={`${title}: histogram of ${samples.length} simulated report-only paths; ${subtitle}`}>
       <ResponsiveContainer width="100%" height="100%">
@@ -185,7 +195,7 @@ function SampleHistogram({ title, subtitle, samples, marker, markerLabel, footer
           <XAxis
             dataKey="bin" tickLine={false} axisLine={{ stroke: '#dce5ee' }} minTickGap={16}
             tick={{ fontSize: 10, fill: '#70859a' }}
-            tickFormatter={(label: any) => compactMoney(bins[Number(label)]?.mid ?? 0)}
+            tickFormatter={(label: any) => valueFormatter(bins[Number(label)]?.mid ?? 0)}
           />
           <YAxis allowDecimals={false} tickLine={false} axisLine={false} width={34}
             tick={{ fontSize: 10, fill: '#70859a' }} />
@@ -193,7 +203,7 @@ function SampleHistogram({ title, subtitle, samples, marker, markerLabel, footer
             formatter={(value: any) => [`${value} simulated paths`, 'Count']}
             labelFormatter={(label: any) => {
               const b = bins[Number(label)]
-              return b ? `Net ${compactMoney(b.lo)} – ${compactMoney(b.hi)}` : 'Net'
+              return b ? `${valueNoun} ${valueFormatter(b.lo)} – ${valueFormatter(b.hi)}` : valueNoun
             }}
           />
           <Bar dataKey="count" fill="#188a9c" radius={[2, 2, 0, 0]} />
@@ -258,6 +268,14 @@ function GateExtra({ gate }: { gate: VettingGate }) {
       </table>
     </div>
   }
+  if (gate.id === 'random' && gate.bar_proof_mode) {
+    return <div className="mt-3">
+      {gate.bar_proof_window_mismatch && gate.bar_proof_mismatch_message && <div className="proof-warn" data-testid="barproof-gate-warning" role="status">
+        <AlertTriangle size={14} aria-hidden="true" /><span>{gate.bar_proof_mismatch_message}</span>
+      </div>}
+      <div className="text-[10.5px] text-slate-500 leading-relaxed">Derived from the attached bar-history random-entry benchmark — it replaces the direction-randomised null for this gate only. Bar-level null, not an EA/tick replay.</div>
+    </div>
+  }
   if (gate.id === 'parameter_grid') {
     if (gate.proof_mode && Array.isArray(gate.proof_rows)) {
       return <div className="mt-3">
@@ -303,6 +321,7 @@ function GateCard({ gate }: { gate: VettingGate }) {
               <Icon size={11} aria-hidden="true" />{STATUS_LABEL[gate.status]}
             </span>
             {gate.proof_mode && <span className="tag-chip" data-testid="gate-proof-chip">MT5 proof applied</span>}
+            {gate.bar_proof_mode && <span className="tag-chip" data-testid="gate-barproof-chip">Bar benchmark applied</span>}
           </div>
           <p className="text-[10.5px] text-slate-500 mt-0.5 leading-snug">{gate.subtitle}</p>
         </div>
@@ -334,6 +353,8 @@ export default function Vetting({ run }: { run: RunPayload }) {
   const [reloadKey, setReloadKey] = useState(0)
   const [proof, setProof] = useState<ProofManifest | null>(null)
   const [proofStoredError, setProofStoredError] = useState('')
+  const [barEvidence, setBarEvidence] = useState<BarBenchmark | null>(null)
+  const [barStoredError, setBarStoredError] = useState('')
 
   useEffect(() => {
     let cancelled = false
@@ -343,6 +364,9 @@ export default function Vetting({ run }: { run: RunPayload }) {
     const stored = loadStoredProof(run.id)
     setProof(stored.manifest)
     setProofStoredError(stored.error)
+    const storedBar = loadStoredBarProof(run.id)
+    setBarEvidence(storedBar.evidence)
+    setBarStoredError(storedBar.error)
     apiGet<VettingReport>(`/api/runs/${encodeURIComponent(run.id)}/vet`)
       .then(data => {
         if (cancelled) return
@@ -417,6 +441,7 @@ export default function Vetting({ run }: { run: RunPayload }) {
     <div className="flex flex-wrap items-center gap-2">
       <span className="tag-chip">Evidence: report-only</span>
       {proof&&<span className="tag-chip" data-testid="proof-attached-chip">Real-execution proof attached</span>}
+      {barEvidence&&<span className="tag-chip" data-testid="barproof-attached-chip">Bar benchmark attached</span>}
       {STATIC_MODE&&isUploadedId(run.id)&&<span className="tag-chip" data-testid="vet-uploaded-label">Uploaded on this device</span>}
       <button type="button" className="vet-btn-secondary" onClick={downloadJson} disabled={!report}>
         <Download size={13} aria-hidden="true" /> Download JSON
@@ -438,8 +463,10 @@ export default function Vetting({ run }: { run: RunPayload }) {
     </div>
   }
 
-  const displayReport = proof ? applyProofGate(report, proof) : report
+  const withProof = proof ? applyProofGate(report, proof) : report
+  const displayReport = barEvidence ? applyBarGate(withProof, barEvidence) : withProof
   const proofGate = proof ? deriveProofGate(proof, report.config, report.run) : null
+  const barGate = barEvidence ? deriveBarGate(barEvidence, report.run) : null
   const baseline = reportGate(displayReport, 'baseline')
   const holdout = reportGate(displayReport, 'holdout')
   const noise = reportGate(displayReport, 'noise')
@@ -471,7 +498,9 @@ export default function Vetting({ run }: { run: RunPayload }) {
     },
     {
       label: 'Random percentile', value: random?.percentile_rank !== null && random?.percentile_rank !== undefined ? `${fmt(random.percentile_rank, 1)}%` : '—',
-      sub: `Null p${fmt(randomBeat, 0)} threshold ${money(random?.p95, 0)}`,
+      sub: barGate
+        ? `Bar-history p95 ${fmt(barGate.p95, 4)} · ${fmt(barGate.pathsValid, 0)} paths`
+        : `Null p${fmt(randomBeat, 0)} threshold ${money(random?.p95, 0)}`,
     },
     {
       label: 'MC profit probability', value: monteCarlo?.profitable_pct !== null && monteCarlo?.profitable_pct !== undefined ? `${fmt(monteCarlo.profitable_pct, 1)}%` : '—',
@@ -500,12 +529,20 @@ export default function Vetting({ run }: { run: RunPayload }) {
     <VerdictBanner report={displayReport} />
 
     <ProofEvidence
-      key={run.id}
+      key={`proof-${run.id}`}
       runId={run.id}
       report={report}
       proof={proof}
       storedError={proofStoredError}
       onProofChange={manifest => { setProof(manifest); setProofStoredError('') }}
+    />
+    <BarProofEvidence
+      key={`bar-${run.id}`}
+      runId={run.id}
+      report={report}
+      evidence={barEvidence}
+      storedError={barStoredError}
+      onEvidenceChange={evidence => { setBarEvidence(evidence); setBarStoredError('') }}
     />
 
     {STATIC_MODE&&<section className="card p-4 md:p-5" aria-labelledby="vet-browser-title" data-testid="vet-browser-note">
@@ -588,14 +625,23 @@ export default function Vetting({ run }: { run: RunPayload }) {
           markerLabel="Actual"
           footer={`Actual net ${money(baseline?.net, 0)} · p5 ${money(monteCarlo?.p5, 0)} · median ${money(monteCarlo?.p50, 0)} · p95 ${money(monteCarlo?.p95, 0)} · ${mcBasisShort}`}
         />
-        <SampleHistogram
+        {barEvidence && barGate ? <SampleHistogram
+          title="Bar-history random-entry null"
+          subtitle={`${fmt(barGate.pathsValid, 0)} random-entry path totals · dashed line marks p95 threshold`}
+          samples={barEvidence.random.path_totals}
+          marker={barGate.p95}
+          markerLabel="p95"
+          footer={`Actual normalized total ${fmt(barGate.actual, 4)} · p50 ${fmt(barGate.p50, 4)} · p95 ${fmt(barGate.p95, 4)} · p99 ${fmt(barGate.p99, 4)} · bar-level only, not EA/tick replay`}
+          valueKind="return"
+          chip="Bar benchmark evidence"
+        /> : <SampleHistogram
           title="Direction-randomised null"
           subtitle={`${fmt(random?.paths, 0)} sign-flipped null paths · dashed line marks p${fmt(randomBeat, 0)} threshold`}
           samples={random?.samples ?? []}
           marker={random?.p95}
           markerLabel={`p${fmt(randomBeat, 0)}`}
           footer={`Actual net ${money(random?.actual, 0)} · percentile rank ${fmt(random?.percentile_rank, 1)}% · p${fmt(randomBeat, 0)} threshold ${money(random?.p95, 0)}`}
-        />
+        />}
       </div>
     </section>
 
@@ -618,7 +664,9 @@ export default function Vetting({ run }: { run: RunPayload }) {
         <ul className="vet-caveat-list">
           <li><b>Retrospective holdout, not untouched out-of-sample data.</b> The report already includes the holdout period; it was not locked away during optimisation.</li>
           <li><b>No bar/tick replay.</b> PipLens stores closed round trips, not the original price history, so altered-history and replayed-execution tests are only price-sensitivity proxies.</li>
-          <li><b>No true random-entry benchmark.</b> The null flips realised direction signs; it does not recreate random entries with the same holding times.</li>
+          {barGate
+            ? <li data-testid="bar-random-caveat"><b>Bar-level random-entry null {barGate.status === 'pass' ? 'passed' : 'failed'} on supplied M1 bars.</b> {barGate.caveat}</li>
+            : <li><b>No true random-entry benchmark.</b> The null flips realised direction signs; it does not recreate random entries with the same holding times.</li>}
           <li><b>Late-fill is a proxy.</b> Costs are applied to realised trades, not actual fills on future bars, so spread spikes, missed fills and order rejection are not simulated.</li>
           <li><b>No live approval.</b> Even a full pass only earns independent forward/demo testing; it does not prove future profitability or remove overfitting risk.</li>
         </ul>

@@ -511,3 +511,167 @@ Everything below ran locally on the built `dist` only.
 - Not run: the full Python engine test suite and local API mode browser QA (server/Python engine
   untouched; this is a pure browser feature and static QA is the primary coverage). The global
   `tests/qa_onthego_full.py` regression is green.
+
+## Bar-history random-entry benchmark UI (v0.3.0, 2026-12-26, Vision) — verified
+
+### What changed
+
+- `src/proofModel.ts`: added the bar-benchmark model and pure functions only (existing proof-manifest
+  logic untouched): `BAR_BENCHMARK_SCHEMA`, `MAX_BAR_PROOF_CHARS`, `parseBarBenchmark`,
+  `deriveBarGate`, `applyBarGate`, and per-run storage `barProofStorageKey` /
+  `loadStoredBarProof` / `storeBarProofText` / `removeStoredBarProof` under
+  `piplens.barproof.<runId>`.
+- `src/components/BarProofEvidence.tsx` (new): **Bar-history random-entry null** panel with
+  **Attach bar benchmark (.json)**, inline `role="alert"` validation errors, **Remove bar evidence**,
+  window-mismatch warning, evidence card (dataset window + run symbol/period, actual normalized total,
+  random p50/p95/p99, percentile rank, PASS/FAIL, trades used, M1 bars in window, valid/requested paths,
+  seed, spread assumption, runtime, source basenames + short SHA-256, cost assumptions), what the
+  benchmark is, and all evidence limitations rendered as plain React text. The explanation reads
+  exactly: "Produced by the Python bar benchmark from real M1 bars. Attaches only to this run on this
+  device." Local source paths are normalized to basenames; full local paths are never rendered.
+- `src/components/Vetting.tsx`: loads bar evidence per run independently of the proof manifest,
+  renders the bar panel after the proof panel, and when attached derives
+  `withProof = proof ? applyProofGate(report, proof) : report` then
+  `displayReport = barEvidence ? applyBarGate(withProof, barEvidence) : withProof`.
+  The **random** gate only gets the bar title/summary/subtitle/method/limitation/metrics and a
+  "Bar benchmark applied" chip; its gate card gets the bar-level-only note and any window warning.
+  The random percentile headline and the second histogram use the bar evidence (path totals,
+  normalized-return axis, p95 marker, "Bar benchmark evidence" chip). The "What this does not prove"
+  list swaps only the "No true random-entry benchmark" bullet for the evidence-backed pass/fail bullet
+  while attached; the original bullet returns on Remove. Other gates and the proof-manifest
+  `parameter_grid` override are untouched. With no bar evidence, the rendered random gate, caveat,
+  headline and chart are byte-for-byte identical to before (QA compares outerHTML/innerText).
+- `tests/bar_proof_model.test.mjs` (new, `node --test`): **12 tests** covering the real evidence parse,
+  pass/fail gate views, window mismatch, only-random override + verdict recompute, combined
+  manifest + bar evidence, tampered pass/verdict/percentile/distribution rejection, wrong schema,
+  malformed/oversized/typed fields, path_totals/paths_valid/requested/count consistency, missing
+  structures, plain-data HTML strings, per-run storage/corrupt/quota errors.
+- `tests/qa_bar_proof_ui.py` (new): dist-only static Playwright QA at `/piplens/` (log
+  `qa_bar_proof_ui.log`; screenshots `screenshots/bar_proof_ui.png`,
+  `screenshots/bar_proof_ui_mobile.png`, `screenshots/bar_proof_ui_gate.png`).
+- `README.md`: browser-edition persistence wording and a new bar-history benchmark paragraph; the
+  default-proxy/limits wording now says the random gate is report-only unless validated bar evidence is
+  attached (and remains bar-level, not an EA/tick replay).
+- `VERIFICATION.md`: this section. Backups of every changed existing file are under
+  `backups/v0.3.0-pre-bar-ui/` (`README.md`, `VERIFICATION.md`, `src/styles.css`,
+  `src/components/Vetting.tsx`, `src/proofModel.ts`). No new dependencies. Proof modules, worker,
+  server and snapshots were not modified; no git commit/push by Vision.
+
+### Validation and gate logic (random only, when bar evidence is attached)
+
+- `parseBarBenchmark` requires the exact schema `piplens.proof.bar_benchmark/1` (missing/wrong/other
+  schemas rejected), finite numbers and whole non-negative counts, required `window`, `sources`,
+  `bars`, `trades`, `parameters`, `costs`, `actual`, `random`, `comparison`, `methodology`,
+  `limitations`, `generated_at` and `elapsed_seconds` structures. Max input 500,000 characters
+  (real evidence 35,223 bytes).
+- Consistency checked: `sources` run-report/bar SHA-256 are 64 hex; `used + excluded = in_window`;
+  `long + short = used`; `total_in_report` sums before/after/unknown/in-window; excluded reasons sum to
+  excluded; `entry_bar_matched = used`; `actual.n = trades.used`; `actual.avg_return =
+  total_return / n`; `paths_requested = paths_valid + paths_invalid = parameters.paths`;
+  `path_totals.length = paths_valid`; every path total is finite.
+- The comparison is **recomputed from `random.path_totals`** (sorted linear-interpolation
+  p05/p50/p95/p99, mean, population std, min/max; percentile rank `100*(below + 0.5*equal)/paths_valid`).
+  Stated distribution fields, p95, percentile rank, pass and verdict must agree with that
+  recomputation. Pass is `actual.total_return > p95`; verdict must be `"pass"` iff pass is true.
+  A hand-edited pass flag/verdict/percentile/p95/path total is rejected before storage or display.
+  `deriveBarGate` status is pass iff the validated comparison passed; otherwise fail.
+- `applyBarGate` sets only gate `id === 'random'`: status, title ("Bar-history random-entry null"),
+  subtitle/summary/method/limitation/metrics, `samples = path_totals`, `paths`, `actual`, `p95`,
+  `percentile_rank`, `above_threshold`, `beat_pct: 95`, `bar_proof_mode` and mismatch fields. It does not
+  mutate the input report. It recomputes passed/failed/insufficient and the verdict
+  (REJECT if any fail, HOLD if any insufficient, else ADVANCE) from the final seven gates.
+- Combined attach order in Vetting: `applyProofGate` first (parameter_grid only), then `applyBarGate`
+  (random only). QA with the real 49/49 manifest + real bar evidence: grid `pass` with 49 proof rows and
+  "MT5 proof applied", random `pass` with "Bar benchmark applied", final counts `5 / 1 / 1 / 7`, verdict
+  `REJECT` (delay fail + noise insufficient remain); proof window mismatch warning appears in the proof
+  panel and inside the grid card; bar window matches HYDRA so no bar warning. Removing bar evidence
+  while the manifest stays attached restores the original random card/caveat while the grid proof
+  override remains; removing the manifest restores the original grid card.
+- Window mismatch (bar window vs run report period) is labelled in the bar panel warning, the random
+  gate card warning, the gate summary and limitation, without hiding the derived status. On HYDRA
+  (2023-11-01→2026-12-01) the real evidence window matches; attaching the same evidence to the
+  TN_Master run (2023-01-01→2026-12-01) showed
+  `Bar-benchmark window 2023-11-01→2026-12-01 differs from this run’s report period
+  2023-01-01→2026-12-01; the bar evidence does not cover the full report period.` in both places.
+- Caveat swap: while attached, the "No true random-entry benchmark. The null flips realised direction
+  signs; it does not recreate random entries with the same holding times." bullet becomes
+  "Bar-level random-entry null passed/failed on supplied M1 bars." plus actual vs p95/percentile/counts
+  and "This is a bar-based null, not EA/tick replay." The bullets "Retrospective holdout...", "No
+  bar/tick replay...", "Late-fill is a proxy..." and "No live approval..." remain. Remove restores the
+  original caveat, headline, chart and random gate exactly (QA compares DOM/text snapshots).
+- The bar panel shows every evidence limitation (8 from the real file), including the bar-level-only
+  scope, M1 bar-open/exit approximation vs mid-bar actual entries, flat assumed spread + mean
+  commission/swap rate, possible bar-feed/report mismatch, independent direction/duration permutations,
+  equal-weight non-compounded sums, Monte Carlo sampling error, and one-run/one-seed/one-window scope.
+  It explicitly says the benchmark uses bar-based random entries with the same trade count, long/short
+  mix and holding-time multiset — **not an EA/tick replay**.
+
+### Checks actually run
+
+- `npm run types` → exit 0 (`tsc --noEmit`, no output).
+- `node --test tests/proof_model.test.mjs tests/bar_proof_model.test.mjs` → **29 tests, 29 pass, 0 fail**
+  (Node v26.13.1; 17 existing proof-manifest tests + 12 new bar-evidence tests).
+- `python -m unittest discover -s tests/proof -p "test_*.py"` → **Ran 48 tests in 2.123s — OK**
+  (existing proof module tests, unchanged; progress lines go to stderr).
+- Static build (TEMP/TMP=`.tmp`, `VITE_STATIC=1`, `VITE_BASE=./`, `npm run build:pages`) → exit 0,
+  2212 modules, built in 16.63 s; `dist/index.html` used relative `./assets/index-DSo-_AE8.js`
+  (1,227.66 kB, gzip 338.47 kB) and `index-B38zs-fx.css` (49.66 kB, gzip 10.97 kB).
+- `python tests/qa_bar_proof_ui.py` (dist-only server at `/piplens/`, Chrome headless) → exit 0,
+  **13 PASS checks**, `QA_BAR_PROOF_RESULT {"passed": 13, ...}`, log `qa_bar_proof_ui.log`.
+  Real bar evidence at QA time: 35,223 bytes, schema `piplens.proof.bar_benchmark/1`,
+  actual normalized total `0.9824063347462827`, p50 `-0.7395138836432584`, p95
+  `-0.5926909087837741`, p99 `-0.5397531780463908`, percentile rank `100.0`, pass `true`,
+  verdict `pass`, 1000/1000 valid paths, 4541 trades used, 1,087,135 M1 bars in window,
+  seed 20261226, spread USD 0.50/oz round trip, runtime 14.595 s; run source
+  `hydrabreakoutscalperrebuild-final-hf-full-postsplit-momsellafter.json · 22cd148a6528`,
+  bar feed `xauusd_m1.npy · f3a32a20738f`; no local paths rendered.
+  HYDRA before: `baseline pass, holdout pass, noise insufficient, random pass, delay fail,
+  monte_carlo pass, parameter_grid insufficient` → `REJECT`, counts `4 / 1 / 2 / 7`.
+  After attaching bar evidence only: random stays `PASS` (status derived from evidence) with bar
+  title/summary/8 metrics/limitation; other six gate cards DOM-identical; headline and bar histogram
+  updated; caveat swapped; counts still `4 / 1 / 2 / 7`. `piplens.barproof.<runId>` set while
+  `piplens.proof.<runId>` is still absent. Reload persists; switching to the winner shows no bar
+  evidence and original gates/caveat/chart; switching back reloads it. Remove clears the key and
+  restores original random outerHTML, caveat, headline, chart and verdict; absent after reload.
+  Mismatch on the TN_Master run displayed the warning in panel + gate and preserved derived status;
+  Remove there restored that run's original DOM/text while keeping HYDRA's stored evidence.
+  Malformed JSON, wrong schema (`piplens.proof.manifest/1`), tampered pass flag
+  (`pass flag is inconsistent with actual > p95 (actual 0.982406, p95 -0.592691)`) and
+  path_totals length mismatch (`999 totals but random.paths_valid is 1000`) each showed a readable
+  inline `role="alert"` and attached/changed nothing. Both-attached and independent-remove checks
+  are described above. Mobile 390×844 with the full bar panel: `scrollWidth == innerWidth ==
+  body.scrollWidth == 390` (no horizontal overflow). Network: 22 requests, all GET to
+  `127.0.0.1:<port>/piplens/`, zero `/api/`, no external hosts; zero page/console errors.
+- `python tests/qa_proof_ui.py` (existing proof-manifest regression on the same static dist) →
+  exit 0, **15 PASS checks**, `QA_PROOF_RESULT {"passed": 15, ...}`, log `qa_proof_ui.log`:
+  real 49/49 manifest still yields parameter_grid pass, 49 rows, window warning, REJECT
+  `5 / 1 / 1 / 7`, other gates unchanged, reload/run-switch/remove/synthetic fail branches and
+  browser re-run all pass; 25 requests all static GET under `/piplens/`, zero `/api/`, zero console errors.
+- Final normal local build (after QA): `npm run build` → exit 0, 2212 modules, built in 14.85 s;
+  root-base `dist/index.html` → `/assets/index-Cyr_aLkG.js` (1,220.05 kB, gzip 336.18 kB) and
+  `index-B38zs-fx.css` (49.66 kB, gzip 10.97 kB). `public/static/` untouched. Dist is now the normal
+  local build — root must rebuild the static edition (`VITE_STATIC=1 VITE_BASE=./ npm run build:pages`)
+  before publishing/deploying. Nothing here claims a push, deploy or changed public URL.
+
+### Known limits / notes
+
+- Validation proves the attached file is internally consistent (including the pass rule from its own
+  path totals), not that the Python benchmark actually ran on those M1 bars: hashes are displayed/
+  checked for shape but not recomputed in the browser, and there is no cryptographic binding to the
+  selected run beyond the manual attach and the window-mismatch warning. Attaching a same-window bar
+  file to the wrong run would not be detected. Re-attach a newer evidence file after re-running the
+  benchmark; storage holds a snapshot of the validated raw input (localStorage is per origin/profile/
+  run, not synced; the UI renders only basenames/short hashes).
+- Raw validated JSON is stored locally (including its original source path strings) so it can be
+  re-validated on reload; no absolute paths are rendered. Storage size cap is 500,000 characters
+  (real file 35,223 bytes); quota/unavailable-storage errors show readable alerts and attach nothing.
+- A pass upgrades **only** the random gate and only while attached. It is still a bar-level entry-timing
+  null with fixed/assumed spread and mean commission/swap rate, M1 bar-open/exit approximations,
+  independent direction/duration permutations, equal-weight sums and no multiple-testing adjustment.
+  It is not an EA replay, tick simulation, altered-history test, late-fill simulation, independent
+  holdout or forward validation; other gates remain report-only except parameter_grid when a proof
+  manifest is attached. The "Read this as research triage..." integrity note and default report-only
+  chips/wording are intentionally unchanged.
+- Not run: local API mode browser QA or a full Python vetting-engine test suite (server/engine
+  untouched; the existing Python proof suite's 48 tests were rerun and pass). Static Chromium QA is
+  the primary coverage.

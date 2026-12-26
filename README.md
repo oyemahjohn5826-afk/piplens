@@ -29,8 +29,9 @@ this account requires a public repository. The app is hosted on GitHub Pages.
   Reports are parsed in your browser and never uploaded to a server or the public repo.
   Uploads are not synced across devices or browsers, and clearing site data loses them.
   Vetting form inputs and re-run results are kept in memory for the open tab only — they reset on
-  reload — except an attached proof manifest, which is saved per run in localStorage
-  (`piplens.proof.<runId>`) so the evidence panel and proof-derived gate return on reload.
+  reload — except an attached proof manifest (`piplens.proof.<runId>`) and attached
+  bar-history benchmark evidence (`piplens.barproof.<runId>`), which are saved per run in
+  localStorage so the evidence panels and their derived gates return on reload.
   Only the uploaded report payload itself is persisted in IndexedDB. Exports are built on demand.
 - **Real-execution proof in Vetting (browser and local):** use **Attach proof manifest (.json)** to
   load the `manifest.json` produced by the MT5 proof worker for the selected run. Attaching is
@@ -49,6 +50,31 @@ this account requires a public repository. The app is hosted on GitHub Pages.
   not certified untouched unless executed and marked `attested_untouched` (a user assertion, not a
   1:1 guarantee). Unit check: `node --test tests/proof_model.test.mjs`. Static browser QA:
   `python tests/qa_proof_ui.py` (after the static build above).
+- **Bar-history random-entry benchmark in Vetting (browser and local):** use **Attach bar benchmark
+  (.json)** to load the `bar_evidence.json` produced by the Python bar benchmark
+  (`proof/bar_tests.py`) from real M1 bars. The file is validated in the page: exact schema
+  `piplens.proof.bar_benchmark/1`, required structures/numbers, `random.path_totals` length ==
+  `random.paths_valid`, used/actual trade counts, and the comparison recomputed from
+  `random.path_totals` (stated p50/p95/p99, percentile rank, pass and verdict must agree; a tampered
+  pass flag is rejected). Local source paths are reduced to basenames + short SHA-256 hashes before
+  display. Evidence is stored only in this browser's localStorage for that run
+  (`piplens.barproof.<runId>`, independent of the proof manifest key; ~35 KB real file, 500 KB cap;
+  quota errors are shown inline). **Remove bar evidence** clears it. The card shows dataset window,
+  run symbol/period, trades used, M1 bars in window, seed, valid paths, spread/cost assumptions,
+  actual normalized total, random p50/p95/p99, percentile rank, PASS/FAIL, runtime, source
+  basenames/short hashes, what the bar-level benchmark is, and all evidence limitations.
+  For the **random** gate only: valid evidence replaces the direction-randomised null title, summary,
+  method, limitation and metrics with the bar-history result (pass iff the evidence pass is true,
+  i.e. actual > p95), updates the random percentile headline and histogram, and replaces the
+  "No true random-entry benchmark" caveat with the evidence-backed bar-level statement. A
+  bar/report window mismatch is always labelled. With no evidence the original random gate and
+  caveat remain unchanged. The proof manifest's `parameter_grid` override is independent; both may
+  be attached and the verdict counts/word come from the final seven gates. This is a bar-level
+  random-entry null (same trade count, independently permuted long/short and holding-time multisets,
+  M1 bar opens/exits, flat assumed spread + mean commission/swap rate) — **not an EA replay, tick
+  simulation, altered-history test, late-fill simulation or forward validation**. Unit check:
+  `node --test tests/bar_proof_model.test.mjs`. Static QA: `python tests/qa_bar_proof_ui.py`
+  (after the static build above).
 - **The built-in snapshot is still static:** the 20 stored runs and their precomputed default
   vetting reports/exports under `public/static/` are generated at build time. Uploaded runs
   are layered on top in the selector (e.g. `20 snapshot + 1 uploaded`). The snapshot is frozen
@@ -139,9 +165,10 @@ this account requires a public repository. The app is hosted on GitHub Pages.
 - **Proxy vs missing evidence:** Holdout is a **retrospective trade split**,
   not a genuinely untouched out-of-sample period — the report already includes
   that period. Noise is a **trade-level price-shock proxy**, not a replay of
-  bars/ticks, stops or spread regimes. Random is a **direction-randomised null
+  bars/ticks, stops or spread regimes. By default Random is a **direction-randomised null
   (report-only proxy)** and does not recreate random entries with the same
-  holding times because bars are missing. Delay is an **adverse late-fill cost
+  holding times because bars are missing; attaching validated bar-history evidence upgrades that
+  gate only to a bar-level random-entry null (not an EA/tick replay). Delay is an **adverse late-fill cost
   proxy**, not actual bar-by-bar fill simulation. Monte Carlo is a
   **bootstrap + skip approximation** that resamples per-trade percentage returns
   and compounds from the initial deposit when the `balance_after` basis is valid
@@ -157,8 +184,9 @@ this account requires a public repository. The app is hosted on GitHub Pages.
   so 48 distinct peers are enough for 49 settings). Re-run vetting. The live
   winner currently has only **3 distinct settings** (base plus uniform 0.074
   and 0.075), all profitable — **3/49, NEED DATA**; nothing is fabricated.
-- **Honest limits:** report-only proxies from already-completed backtests, no
-  bars/ticks or EA logic stored, no true random-entry benchmark, no live
+- **Honest limits:** report-only proxies from already-completed backtests by default; no
+  bars/ticks or EA logic stored, no true random-entry benchmark unless bar-history evidence is
+  attached (and then bar-level only, never an EA/tick replay), no live
   approval. The default live winner **REJECTs**: baseline, holdout, noise,
   random and Monte Carlo pass; the 3-bar late-fill proxy turns negative
   (worst net −$215,980.88); the parameter grid is 3/49 NEED DATA. Passing all
