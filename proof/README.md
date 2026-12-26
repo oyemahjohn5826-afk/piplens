@@ -470,3 +470,88 @@ Tests: `tests/proof/test_altered_history.py` (19 tests); the full proof suite wa
 tests OK and `python -X utf8 -m proof.hydra_parity` re-confirmed EXACT_PARITY (95
 trades, net 69.37, PF 1.32) after the change. Logs: `tests_all.log`, `parity_after.log`,
 `tdd_red.log`, `tdd_green_attempt1.log` under `proof/results/hydra-altered-history/`.
+
+## Entry-fill latency replay (`proof/late_fill.py`, 2026-12-26)
+
+A real bar-level delayed-entry replay on the parity-verified HYDRA HF week. It replays the
+actual tick path; it does not subtract a cost or shift P&L. `proof/hydra_engine.py` gained
+an optional `fill_latency_bars=N` argument on `HydraEngine` / `run_backtest` (default 0).
+At 0 the result is identical to the previous engine and parity is unchanged.
+
+**Method.** EA order logic is unchanged: pending stop orders are placed, pulled, cancelled,
+re-armed and expired by the same rules. With latency N an accepted pending order becomes
+fill-eligible N M1 bars (N*60 s) after its placement tick. Before eligibility it cannot fill
+(a trigger touch is only counted); at the first eligible tick, if the trigger condition
+already holds, it fills at that tick's actual quote (ask for a buy, bid for a sell) — the
+gap/through fill. If the trigger first holds later, it fills at the pending trigger price
+(the parity engine's stop-fill convention). SL/TP exits and trailing are **not** delayed;
+after the actual fill the unchanged engine manages the position. Spread/cost is the parity
+model (bid = bar - 0.01, ask = bar + 0.50, 51-point effective spread); no synthetic slippage
+is added and commission/swap were not in the oracle. Orders cancelled while still ineligible
+are `missed_before_eligible` and excluded from P&L. `rejected_at_placement` counts the
+engine's usual price/session rejections (base run: 1363 of them too), not a latency cost.
+Every accepted pending order is accounted as filled, cancelled while ineligible, cancelled
+after eligibility without fill, or unfilled at end. This is an **entry-fill latency model,
+not a full broker simulation**.
+
+**Command** (from `fxblue-app`):
+
+```powershell
+python -X utf8 -m proof.late_fill `
+  --config tests/proof/fixtures/HYDRA_Rebuild_Mode0_HighFrequency_orig0652.set `
+  --bars-dir ..\..\hydra-breakout-scalper\_data --delays 1,2,3 --workers 4 `
+  --out proof\results\hydra-late-fill\late_fill_evidence.json
+```
+
+**Real run** (2026-12-26; evidence and log are local/gitignored):
+`proof/results/hydra-late-fill/late_fill_evidence.json`, `late_fill_run.log`.
+
+| delay (M1 bars) | trades | net | PF | win rate | max DD $ (%) | final balance | filled | gap / trigger fills | triggered while ineligible |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 (base, oracle reference) | 95 | +69.37 | 1.32 | 49.47% | 98.18 (16.00) | 569.37 | 95 | — | — |
+| 1 | 96 | +43.42 | 1.19 | 47.92% | 104.80 (17.45) | 543.42 | 96 | 12 / 84 | 4 |
+| 2 | 95 | +46.02 | 1.22 | 49.47% | 82.64 (14.13) | 546.02 | 95 | 9 / 86 | 11 |
+| 3 | 91 | +41.47 | 1.18 | 53.85% | 106.74 (17.36) | 541.47 | 91 | 7 / 84 | 16 |
+
+Accounting for delays 1/2/3 bars: pending orders placed 213/212/208; missed while ineligible
+0/0/0; cancelled after eligibility without fill 97/97/97; still unfilled at end 20/20/20;
+placement rejections 1363/1364/1364 (base 1363); open positions at end 0/0/0. Gross
+profit/loss: 268.44/−225.02, 259.70/−213.68, 268.11/−226.64. Runtime 18.4 s with 4 workers.
+
+**Gate outcome: PASS.** The zero-latency base equals the MT5 oracle reference (95 trades,
+net 69.37, PF 1.32, 49.47% win, 569.37 final, 0 open) and all three delays net > 0. This is
+not "latency is harmless": every delayed net is lower than base (43.42/46.02/41.47 vs 69.37),
+PF falls (1.19/1.22/1.18 vs 1.32) and the 1-bar run closes 96 trades vs 95 (EA state diverges
+after a latency-altered fill; no original trade is forced). Default `run_backtest` and
+`python -X utf8 -m proof.hydra_parity` still give **EXACT_PARITY** 95/95, net 69.37, PF 1.32
+after this change.
+
+**Evidence (`piplens.proof.late_fill/1`).** `run_late_fill_suite(config, bars,
+delays=(1,2,3), workers=...)` returns engine sha256 (+ config hash), preset sha256, sha256
+of all five bar files plus the window's M1 fingerprint, window, delays, `latency_model`,
+base row, `base_reference`, `results` / `per_delay` rows (trades, net, gross, PF, win rate,
+max drawdown $ and %, final balance, open positions and the latency counters),
+`criteria` / `pass`, methods and limitations. `validate_evidence(payload)` rejects
+non-finite JSON, wrong schema and gate-inconsistent rows. PF is `null` only when gross loss
+is 0. Max drawdown is the closed-trade balance curve (deposit then each trade's
+`balance_after`), not floating/intrabar equity. The CLI exits 0 when the run completed and
+evidence was written; read `pass` in the JSON.
+
+**Tests.** `tests/proof/test_late_fill.py` (17 tests): handmade future-quote gap fill on both
+sides, missed-cancel accounting, stop trigger after eligibility at trigger price, SL exit
+not delayed, latency argument validation, zero-latency identical to default, determinism and
+no input mutation, spawn workers == in-process, gate on positive/zero/negative net and base
+mismatch, evidence schema/tampering, real full-week suite. Full proof suite: **104 tests OK
+in 72.2 s** (17 new). Logs: `proof/results/hydra-late-fill/tdd_red.log`,
+`tdd_green_attempt2.log`, `tests_all.log`, `parity_after.log`.
+
+**Limits.** Bar-level MT5 "1 minute OHLC" ticks/spread, not live broker: no order queue,
+variable latency, requotes, partial fills, broker slippage beyond the gap rule, commission or
+swap. Only entry fills are delayed; SL/TP, trailing, news/session closes and cancellations are
+not. Every pending order gets the same deterministic N-minute eligibility. Only a trigger
+already true at the first eligible check fills at the future actual quote; later triggers use
+the pending trigger price. Cancel-while-ineligible counts are not causal attribution (an order
+might also have gone unfilled at zero latency); EA state diverges after the first changed fill.
+One preset, one week, one engine slice (commit 13f9f68); in-sample replay, not OOS or live
+evidence, no generalisation claim. Open positions (none here) would be excluded from
+closed-trade P&L.

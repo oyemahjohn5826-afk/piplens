@@ -227,7 +227,13 @@ class Pivot:
 # Engine
 # ---------------------------------------------------------------------------
 class HydraEngine:
-    def __init__(self, config: dict[str, Any], bars: dict[str, dict[str, np.ndarray]]) -> None:
+    def __init__(self, config: dict[str, Any], bars: dict[str, dict[str, np.ndarray]],
+                 fill_latency_bars: int = 0) -> None:
+        if (isinstance(fill_latency_bars, bool)
+                or not isinstance(fill_latency_bars, (int, np.integer))
+                or int(fill_latency_bars) < 0):
+            raise ValueError(f"fill_latency_bars must be a non-negative integer, got {fill_latency_bars!r}")
+        self.fill_latency_bars = int(fill_latency_bars)
         self.cfg = config
         self.bars = bars
         self.start = int(config["start"])
@@ -246,6 +252,15 @@ class HydraEngine:
         self.live_pending: set[int] = set()              # tickets with a resting stop order
         self.closed_tickets: set[int] = set()            # filled & closed, not yet noticed by EA
         self.fills: list[dict[str, Any]] = []
+        # Optional entry-fill latency (0 = parity engine, no extra bookkeeping).
+        self._pending_meta: dict[int, dict[str, Any]] = {}  # ticket -> latency state
+        self.fill_records: list[dict[str, Any]] = []
+        self._pending_placed = 0
+        self._canceled_while_ineligible = 0
+        self._canceled_after_eligible = 0
+        self._gap_fills = 0
+        self._trigger_fills = 0
+        self._ineligible_triggers = 0
 
         self.slots = [[[Slot() for _ in range(MAX_SLOTS)] for _ in range(SIDES)] for _ in range(GHOSTS)]
         self.pivots: list[list[Pivot]] = [[] for _ in range(GHOSTS)]
@@ -564,6 +579,13 @@ class HydraEngine:
         s.pivotIdx = pivot_idx
         self.slots[sid][side][k] = s
         self.live_pending.add(ticket)
+        if self.fill_latency_bars > 0:
+            self._pending_placed += 1
+            self._pending_meta[ticket] = {
+                "ticket": ticket, "sid": sid, "side": side, "order_price": entry,
+                "placed_at": now, "eligible_at": now + self.fill_latency_bars * 60,
+                "eligible_checked": False, "triggered_while_ineligible": False,
+            }
         self._rec("PLACE", sid, side, entry, sl, tp, vol, ticket, comment,
                   "pivot=%d lots=%.2f" % (pivot_idx, self._pending_lots(side)))
         return True
@@ -742,6 +764,13 @@ class HydraEngine:
                       "rc=10018")
             return False
         self.live_pending.discard(s.ticket)
+        if self.fill_latency_bars > 0:
+            meta = self._pending_meta.pop(s.ticket, None)
+            if meta is not None:
+                if now < meta["eligible_at"]:
+                    self._canceled_while_ineligible += 1
+                else:
+                    self._canceled_after_eligible += 1
         self._rec("CANCEL", sid, side, s.entry, s.sl, s.tp, s.vol, s.ticket, s.comment,
                   "queue rearm" if keep_comment else "drop")
         if keep_comment:
@@ -1208,14 +1237,48 @@ class HydraEngine:
                         trig = ask >= s.entry - EPS
                     else:
                         trig = bid <= s.entry + EPS
+                    fill_price = s.entry
+                    fill_kind = "trigger_price"
+                    meta = (self._pending_meta.get(s.ticket)
+                            if self.fill_latency_bars > 0 else None)
+                    if meta is not None:
+                        if now < meta["eligible_at"]:
+                            if trig and not meta["triggered_while_ineligible"]:
+                                meta["triggered_while_ineligible"] = True
+                                self._ineligible_triggers += 1
+                            continue
+                        if not meta["eligible_checked"]:
+                            meta["eligible_checked"] = True
+                            if trig:
+                                # Already through the trigger at the first eligible tick:
+                                # a gap/through fill at this tick's actual quote.
+                                fill_price = _norm(ask if side == 0 else bid)
+                                fill_kind = "gap_at_first_eligible_check"
                     if trig:
                         self.live_pending.discard(s.ticket)
+                        fill_price = _norm(fill_price)
                         self.positions[s.ticket] = {
-                            "ticket": s.ticket, "sid": sid, "side": side, "entry": s.entry,
+                            "ticket": s.ticket, "sid": sid, "side": side, "entry": fill_price,
                             "sl": s.sl, "tp": s.tp, "vol": s.vol, "open_time": now,
                             "comment": s.comment,
                         }
-                        self._open_trade_record(s.ticket, sid, side, s.entry, s.vol, now, s.comment)
+                        self._open_trade_record(s.ticket, sid, side, fill_price, s.vol, now,
+                                                s.comment)
+                        if meta is not None:
+                            self._pending_meta.pop(s.ticket, None)
+                            if fill_kind == "gap_at_first_eligible_check":
+                                self._gap_fills += 1
+                            else:
+                                self._trigger_fills += 1
+                            self.fill_records.append({
+                                "ticket": s.ticket, "sid": sid,
+                                "side": ("buy", "sell")[side],
+                                "order_price": s.entry, "fill_price": fill_price,
+                                "placed_at": meta["placed_at"],
+                                "eligible_at": meta["eligible_at"], "filled_at": now,
+                                "fill_kind": fill_kind,
+                                "triggered_while_ineligible": meta["triggered_while_ineligible"],
+                            })
         # 2) SL / TP of open positions
         for ticket, pos in list(self.positions.items()):
             side = pos["side"]
@@ -1256,6 +1319,24 @@ class HydraEngine:
         return self.result()
 
     # ---- result -----------------------------------------------------------
+    def latency_summary(self) -> dict[str, Any]:
+        """Entry-fill latency counters (meaningful when ``fill_latency_bars > 0``)."""
+        return {
+            "delay_bars": self.fill_latency_bars,
+            "eligible_after_seconds": self.fill_latency_bars * 60,
+            "pending_orders_placed": self._pending_placed,
+            "filled_orders": len(self.fill_records),
+            "gap_through_fills": self._gap_fills,
+            "trigger_price_fills": self._trigger_fills,
+            "triggered_while_ineligible": self._ineligible_triggers,
+            "missed_before_eligible": self._canceled_while_ineligible,
+            "canceled_after_eligible_unfilled": self._canceled_after_eligible,
+            "unfilled_at_end": len(self._pending_meta),
+            "rejected_at_placement": self.place_fail,
+            "open_positions": len(self._live_trades),
+            "fill_records": [dict(r) for r in self.fill_records],
+        }
+
     def result(self) -> dict[str, Any]:
         for tr in self._live_trades.values():
             tr["status"] = "OPEN"
@@ -1285,7 +1366,7 @@ class HydraEngine:
         gross_loss = sum(t["net_profit"] for t in rows if t["net_profit"] < 0)
         pf = (gross_win / abs(gross_loss)) if gross_loss else (float("inf") if gross_win else 0.0)
         wins = sum(1 for t in rows if t["net_profit"] > 0)
-        return {
+        res = {
             "engine": "proof.hydra_engine",
             "engine_version": "hydra-gr-hf-slice-1",
             "source_commit": "13f9f68",
@@ -1305,6 +1386,9 @@ class HydraEngine:
                 "open_positions": len(self._live_trades),
             },
         }
+        if self.fill_latency_bars > 0:
+            res["fill_latency"] = self.latency_summary()
+        return res
 
 
 def _iso(ts: int) -> str:
@@ -1327,10 +1411,14 @@ def _tick_quotes(o: float, h: float, l: float, c: float) -> list[tuple[int, floa
     return out
 
 
-def run_backtest(config: dict[str, Any], bars: dict[str, dict[str, np.ndarray]]) -> dict[str, Any]:
-    """Deterministic pure-Python replay.  ``config`` from build_config/build_config_from_set."""
-    return HydraEngine(config, bars).run()
+def run_backtest(config: dict[str, Any], bars: dict[str, dict[str, np.ndarray]],
+                 fill_latency_bars: int = 0) -> dict[str, Any]:
+    """Deterministic pure-Python replay.  ``config`` from build_config/build_config_from_set.
 
+    ``fill_latency_bars`` (default 0 = exact parity behaviour): entry-fill latency mode,
+    see ``proof.late_fill``.  Exits are not delayed in that mode.
+    """
+    return HydraEngine(config, bars, fill_latency_bars=fill_latency_bars).run()
 
 # ---------------------------------------------------------------------------
 # CLI
