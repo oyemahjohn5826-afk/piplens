@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import {
-  BarChart3, CheckCircle2, CircleHelp, Download, Info, Layers, Play, RefreshCw, RotateCcw,
+  AlertTriangle, BarChart3, CheckCircle2, CircleHelp, Download, Info, Layers, Play, RefreshCw, RotateCcw,
   ShieldCheck, SlidersHorizontal, XCircle,
 } from 'lucide-react'
 import {
@@ -9,6 +9,8 @@ import {
 import { RunPayload, compactMoney, fmt, money, apiGet, STATIC_MODE } from '../lib'
 import { isUploadedId } from '../engine/uploadStore'
 import { Metric } from './ui'
+import ProofEvidence, { ProofRowsTable } from './ProofEvidence'
+import { applyProofGate, deriveProofGate, loadStoredProof, type ProofManifest, type ProofRow } from '../proofModel'
 
 type GateStatus = 'pass' | 'fail' | 'insufficient'
 type GateFormat = 'money' | 'percent' | 'ratio' | 'integer' | 'number' | 'text' | 'date'
@@ -55,6 +57,10 @@ type VettingGate = {
   available_count?: number
   required_grid_size?: number
   base?: GateBase
+  proof_mode?: boolean
+  proof_rows?: ProofRow[]
+  proof_window_mismatch?: boolean
+  proof_mismatch_message?: string
 }
 type VettingReport = {
   version: string
@@ -253,6 +259,15 @@ function GateExtra({ gate }: { gate: VettingGate }) {
     </div>
   }
   if (gate.id === 'parameter_grid') {
+    if (gate.proof_mode && Array.isArray(gate.proof_rows)) {
+      return <div className="mt-3">
+        {gate.proof_window_mismatch && gate.proof_mismatch_message && <div className="proof-warn" data-testid="proof-gate-warning" role="status">
+          <AlertTriangle size={14} aria-hidden="true" /><span>{gate.proof_mismatch_message}</span>
+        </div>}
+        <div className="text-[10.5px] text-slate-500 leading-relaxed">Derived from the attached real-execution proof — this replaces the stored-report neighbourhood count. Same rows as the proof panel above.</div>
+        <ProofRowsTable rows={gate.proof_rows} compactRows testId="proof-gate-table" />
+      </div>
+    }
     return <div className="mt-3">
       {gate.base && <div className="text-[10.5px] text-slate-500 leading-relaxed">
         Base setting #1: <b className="text-slate-700">{gate.base.name}</b> · net {money(gate.base.net, 0, true)} · PF {gate.base.profit_factor === null ? '∞*' : `${fmt(gate.base.profit_factor, 2)}×`} · {fmt(gate.base.trades, 0)} trades
@@ -287,6 +302,7 @@ function GateCard({ gate }: { gate: VettingGate }) {
             <span className={`vet-status vet-status-${gate.status}`}>
               <Icon size={11} aria-hidden="true" />{STATUS_LABEL[gate.status]}
             </span>
+            {gate.proof_mode && <span className="tag-chip" data-testid="gate-proof-chip">MT5 proof applied</span>}
           </div>
           <p className="text-[10.5px] text-slate-500 mt-0.5 leading-snug">{gate.subtitle}</p>
         </div>
@@ -316,12 +332,17 @@ export default function Vetting({ run }: { run: RunPayload }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [reloadKey, setReloadKey] = useState(0)
+  const [proof, setProof] = useState<ProofManifest | null>(null)
+  const [proofStoredError, setProofStoredError] = useState('')
 
   useEffect(() => {
     let cancelled = false
     setLoading(true)
     setError('')
     setReport(null)
+    const stored = loadStoredProof(run.id)
+    setProof(stored.manifest)
+    setProofStoredError(stored.error)
     apiGet<VettingReport>(`/api/runs/${encodeURIComponent(run.id)}/vet`)
       .then(data => {
         if (cancelled) return
@@ -395,6 +416,7 @@ export default function Vetting({ run }: { run: RunPayload }) {
     </div>
     <div className="flex flex-wrap items-center gap-2">
       <span className="tag-chip">Evidence: report-only</span>
+      {proof&&<span className="tag-chip" data-testid="proof-attached-chip">Real-execution proof attached</span>}
       {STATIC_MODE&&isUploadedId(run.id)&&<span className="tag-chip" data-testid="vet-uploaded-label">Uploaded on this device</span>}
       <button type="button" className="vet-btn-secondary" onClick={downloadJson} disabled={!report}>
         <Download size={13} aria-hidden="true" /> Download JSON
@@ -416,12 +438,14 @@ export default function Vetting({ run }: { run: RunPayload }) {
     </div>
   }
 
-  const baseline = reportGate(report, 'baseline')
-  const holdout = reportGate(report, 'holdout')
-  const noise = reportGate(report, 'noise')
-  const random = reportGate(report, 'random')
-  const monteCarlo = reportGate(report, 'monte_carlo')
-  const grid = reportGate(report, 'parameter_grid')
+  const displayReport = proof ? applyProofGate(report, proof) : report
+  const proofGate = proof ? deriveProofGate(proof, report.config, report.run) : null
+  const baseline = reportGate(displayReport, 'baseline')
+  const holdout = reportGate(displayReport, 'holdout')
+  const noise = reportGate(displayReport, 'noise')
+  const random = reportGate(displayReport, 'random')
+  const monteCarlo = reportGate(displayReport, 'monte_carlo')
+  const grid = reportGate(displayReport, 'parameter_grid')
   const mcBasisShort = monteCarlo?.risk_basis === 'return_compounded'
     ? 'return-compounded from initial deposit'
     : monteCarlo?.risk_basis === 'fixed_dollar_fallback'
@@ -432,8 +456,10 @@ export default function Vetting({ run }: { run: RunPayload }) {
     ? (holdout?.holdout ? '∞' : '—') : `${fmt(holdoutPf, 2)}×`
   const noiseWorst = noise?.worst
   const randomBeat = random?.beat_pct ?? 95
-  const gridValue = grid?.available_count !== undefined && grid?.required_grid_size !== undefined
-    ? `${grid.available_count} / ${grid.required_grid_size}` : '—'
+  const gridValue = proofGate
+    ? `${proofGate.counts.valid} / ${proofGate.counts.planned}`
+    : grid?.available_count !== undefined && grid?.required_grid_size !== undefined
+      ? `${grid.available_count} / ${grid.required_grid_size}` : '—'
   const headline = [
     {
       label: 'Worst noise net', value: noiseWorst !== null && noiseWorst !== undefined ? money(noiseWorst, 0, true) : '—',
@@ -455,14 +481,32 @@ export default function Vetting({ run }: { run: RunPayload }) {
     },
     {
       label: 'Parameter settings', value: gridValue,
-      sub: grid?.profitable_pct !== null && grid?.profitable_pct !== undefined ? `${fmt(grid.profitable_pct, 1)}% profitable · stored runs only` : 'Stored peers only',
+      sub: proofGate
+        ? (proofGate.counts.valid > 0
+          ? `${proofGate.counts.profitable}/${proofGate.counts.valid} profitable · real MT5 proof attached`
+          : 'No valid real MT5 runs yet · real MT5 proof attached')
+        : grid?.profitable_pct !== null && grid?.profitable_pct !== undefined ? `${fmt(grid.profitable_pct, 1)}% profitable · stored runs only` : 'Stored peers only',
     },
   ]
+  const nextSteps = proof && proofGate
+    ? report.next_steps.map(step => /^Ingest at least\b/i.test(step)
+      ? `Parameter-neighbourhood gate now uses the attached real-execution proof (${proofGate.counts.valid}/${proofGate.counts.planned} valid IS runs, gate ${proofGate.status === 'insufficient' ? 'NEED DATA' : proofGate.status.toUpperCase()}) for ${proof.from_date}→${proof.to_date}. This replaces the stored-neighbour ingestion step for that gate only; still run an independent forward/demo test on data the strategy was not tuned on.`
+      : step)
+    : report.next_steps
 
   return <div className="vet-page tab-enter" data-testid="vetting-page">
     {header}
     {error && <div className="vet-alert" role="alert">{error}</div>}
-    <VerdictBanner report={report} />
+    <VerdictBanner report={displayReport} />
+
+    <ProofEvidence
+      key={run.id}
+      runId={run.id}
+      report={report}
+      proof={proof}
+      storedError={proofStoredError}
+      onProofChange={manifest => { setProof(manifest); setProofStoredError('') }}
+    />
 
     {STATIC_MODE&&<section className="card p-4 md:p-5" aria-labelledby="vet-browser-title" data-testid="vet-browser-note">
       <div className="flex items-start gap-2.5">
@@ -564,7 +608,7 @@ export default function Vetting({ run }: { run: RunPayload }) {
         <div className="flex items-center gap-1.5 text-[10px] text-slate-500"><Layers size={12} aria-hidden="true" />Any fail rejects · missing evidence holds</div>
       </div>
       <ol className="vet-gates">
-        {[...report.gates].sort((a, b) => a.number - b.number).map(gate => <li key={gate.id}><GateCard gate={gate} /></li>)}
+        {[...displayReport.gates].sort((a, b) => a.number - b.number).map(gate => <li key={gate.id}><GateCard gate={gate} /></li>)}
       </ol>
     </section>
 
@@ -582,7 +626,7 @@ export default function Vetting({ run }: { run: RunPayload }) {
       <div className="card vet-caveat-card">
         <div className="flex items-center gap-2"><ShieldCheck size={15} className="text-[#147497]" aria-hidden="true" /><h3 className="font-bold text-[14px] text-slate-800">Next steps</h3></div>
         <ol className="vet-caveat-list">
-          {report.next_steps.map((step, index) => <li key={index}>{step}</li>)}
+          {nextSteps.map((step, index) => <li key={index}>{step}</li>)}
         </ol>
         <div className="mt-3 pt-2 border-t border-slate-100 text-[10px] text-slate-400">
           Engine v{report.version} · generated {report.generated_at.replace('T', ' ').replace('+00:00', ' UTC')} · evidence level {report.evidence_level}

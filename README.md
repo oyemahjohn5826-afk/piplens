@@ -28,8 +28,27 @@ this account requires a public repository. The app is hosted on GitHub Pages.
   IndexedDB (`piplens-browser-edition` → `runs`); the selected run id lives in localStorage.
   Reports are parsed in your browser and never uploaded to a server or the public repo.
   Uploads are not synced across devices or browsers, and clearing site data loses them.
-  Vetting form inputs and results are kept in memory for the open tab only — they reset on
-  reload; only the uploaded report payload itself is persisted. Exports are built on demand.
+  Vetting form inputs and re-run results are kept in memory for the open tab only — they reset on
+  reload — except an attached proof manifest, which is saved per run in localStorage
+  (`piplens.proof.<runId>`) so the evidence panel and proof-derived gate return on reload.
+  Only the uploaded report payload itself is persisted in IndexedDB. Exports are built on demand.
+- **Real-execution proof in Vetting (browser and local):** use **Attach proof manifest (.json)** to
+  load the `manifest.json` produced by the MT5 proof worker for the selected run. Attaching is
+  manual — PipLens does not start the worker. The JSON is validated in the page (schema, config ids, run/config hashes and summary-vs-run counts) and stored
+  only in this browser's localStorage for that run; it is never uploaded. The panel shows the EA
+  basename + short hash, dataset window, seed, created/updated times, planned/valid/failed/pending/
+  profitable counts, worker integrity gate and holdout status/attestation, what the evidence does
+  and does not prove, and a scrollable base + neighbour table (changed inputs with delta, status,
+  net, PF, trades, elapsed, short report SHA-256). **Remove proof** clears it. For the
+  **parameter_grid** gate only, real IS runs replace the stored-report count: pass requires
+  `valid == planned_is`, `valid >= required_grid_size` (report config, default 49), zero failed and
+  `profitable_pct >= required_profitable_pct`; enough valid runs below the threshold or any failed
+  run is a fail; pending/short evidence stays NEED DATA. The worker `gate_status` is
+  execution-integrity only and is never used as the trading gate. A proof window that differs from
+  the run's report period is always labelled. Other gates stay report-only; a historical holdout is
+  not certified untouched unless executed and marked `attested_untouched` (a user assertion, not a
+  1:1 guarantee). Unit check: `node --test tests/proof_model.test.mjs`. Static browser QA:
+  `python tests/qa_proof_ui.py` (after the static build above).
 - **The built-in snapshot is still static:** the 20 stored runs and their precomputed default
   vetting reports/exports under `public/static/` are generated at build time. Uploaded runs
   are layered on top in the selector (e.g. `20 snapshot + 1 uploaded`). The snapshot is frozen

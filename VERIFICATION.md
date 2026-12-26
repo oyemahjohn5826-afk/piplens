@@ -404,3 +404,110 @@ Everything below ran locally on the built `dist` only.
   single-field HTML discrepancy above; no trade/metric values differ.
 - Hosted URL/deployment verification is pending root's push + Pages run; nothing here claims the
   public URL already serves this build.
+
+## Real-execution proof UI (v0.3.0, 2026-12-26, Vision) — verified
+
+### What changed
+
+- `src/proofModel.ts` (new, pure TS, no React/network): worker-manifest validation, per-run
+  localStorage load/save/remove, proof gate derivation and display-report application.
+- `src/components/ProofEvidence.tsx` (new): **Real-execution proof** panel with attach/remove,
+  validated evidence summary, holdout verdict/proves-does-not-prove prose and the scrollable
+  49-row base + neighbour table (config id, changed inputs + delta, status, net, PF, trades,
+  elapsed, short report SHA-256, failed error text). All manifest strings render as React text.
+- `src/components/Vetting.tsx`: loads stored proof per run, renders the panel after the verdict
+  banner, and uses `applyProofGate` for the rendered report (parameter_grid only; verdict counts
+  and headline recomputed; the stale "ingest 49 stored neighbours" next step is replaced with the
+  proof-aware step). Proof stays attached when **Run vetting** re-runs in the browser.
+- `src/styles.css`: proof panel, stat tiles, table scroll/sticky header and warning styles.
+- `tests/proof_model.test.mjs` (new, `node --test`): 17 tests — real manifest parse, pass/fail/
+  incomplete gate branches, window mismatch, verdict recompute, holdout assessment, malformed/
+  inconsistent rejection, storage round-trip + quota, untrusted HTML strings/prototype-safe lookup.
+- `tests/qa_proof_ui.py` (new): dist-only static Playwright QA at `/piplens/` (log
+  `qa_proof_ui.log`, screenshots `screenshots/proof_ui.png` and `screenshots/proof_ui_mobile.png`).
+- `README.md`: browser-edition proof paragraph and corrected persistence wording.
+- Backups of every changed existing file are under `backups/v0.3.0-pre-proof-ui/`
+  (`README.md`, `VERIFICATION.md`, `src/styles.css`, `src/components/Vetting.tsx`).
+  No server/engine/manifest/worker files were changed; no commit or push by Vision.
+
+### Gate logic (parameter_grid only, attached proof)
+
+- Counts come from the manifest `summary` after parsing recomputes them from the IS run records and
+  rejects any mismatch (`valid + failed + pending == planned_is`, profitable count/pct, config ids,
+  one IS run per config, run/config hash, unknown configs, duplicate configs).
+- `pass` iff `valid == planned_is` and `valid >= required_grid_size` (validated report config,
+  default 49) and `failed == 0` and `profitable_pct >= required_profitable_pct` (default 100%).
+- `fail` if any run failed, or enough valid runs exist (`valid >= required_grid_size`) and
+  `profitable_pct < required_profitable_pct`. `pending` runs otherwise stay `insufficient`
+  (NEED DATA). The worker's integrity-only `gate_status` is displayed as such and never decides
+  the trading gate; the synthetic branch with worker `gate_status: pass` but 48/49 profitable
+  correctly produced gate `fail`.
+- The derived gate replaces summary, subtitle, method, limitation, metrics (Available settings
+  `valid / planned`, profitable `profitable / valid`, profitable %, required %, failed, pending),
+  rows and the old stored-peer table. Its limitation says real MT5 reruns replaced stored-report
+  counting, scope is only tested IS parameter variability (no tunability/plateau proof), no
+  untouched OOS is established, and bar/tick/random-entry/late-fill/forward limits remain.
+- A proof/report window mismatch is shown in the panel, inside the gate card and in the gate
+  summary and limitation. It does not hide or silently drop the derived status. Other gates are
+  passed through untouched; only verdict counts/word are recomputed from the seven gate statuses.
+- `holdout` is treated as attested only when status is `executed_once`, `reused` or
+  `attested_untouched` AND attestation is `attested_untouched`; the copy calls that a user
+  assertion, not independently verified and not a 1:1 untouched-holdout guarantee.
+
+### Checks actually run
+
+- `npm run types` → exit 0 (tsc --noEmit, no output).
+- `node --test tests/proof_model.test.mjs` → **17 tests, 17 pass, 0 fail** (Node v26.13.1;
+  native TS type stripping).
+- Static build (`TEMP/TMP=.tmp`, `VITE_STATIC=1`, `VITE_BASE=./`, `npm run build:pages`) → exit 0,
+  2211 modules, built in 15.79 s; `dist/assets/index-B38zs-fx.css` 49.66 kB and
+  `dist/assets/index-D6eRZSh0.js` 1,202.07 kB. `dist/index.html` used `./assets/...`.
+- `python tests/qa_proof_ui.py` (dist-only server at `/piplens/`, Chrome headless) → exit 0,
+  **15 PASS checks**, `QA_PROOF_RESULT {"passed": 15, ...}`, log `qa_proof_ui.log`.
+  Real manifest snapshot at QA time: `proof/results/smoke-2025-05-01_2025-05-08/manifest.json`
+  **208,477 bytes**, `valid=49/49`, `failed=0`, `pending=0`, `profitable=49/49` (100.0%),
+  worker `gate_status=pass`, window `2025-05-01→2025-05-08`. Attached from a byte-identical `.tmp`
+  snapshot to avoid racing the background proof worker. Observed: parameter_grid `pass` with
+  summary/metrics/rows, headline `49 / 49` + "real MT5 proof attached", 49 table rows matching
+  manifest per-run data, HYDRA window warning
+  `Proof window 2025-05-01→2025-05-08 differs from this run’s report period 2023-11-01→2026-12-01;
+  evidence is not for the full report period.`, other six gate cards DOM-identical, verdict
+  REJECT `5 / 1 / 1 / 7` (delay fail + noise need data remain), no filesystem paths rendered.
+  Also verified: 390px no horizontal overflow; reload persists; switching to winner run shows no
+  proof/derived gate; switching back restores proof; Remove clears localStorage and restores
+  original parameter_grid + verdict; malformed JSON and count-inconsistent manifest show readable
+  inline `role="alert"` errors and attach nothing; browser **Run vetting** keeps proof attached
+  and the derived gate applied; the stale "ingest 49 stored-neighbour" next step is replaced by a
+  proof-aware step while attached; 25 requests all GET to `127.0.0.1:<port>/piplens/`, zero `/api/`,
+  zero console/page errors.
+- Synthetic fixtures (clearly labelled in QA as not real evidence, written under `.tmp/`) covered
+  the gate branches not present in the 49/49 real manifest: all-valid/all-profitable → pass;
+  48/49 profitable with worker gate_status=pass → fail; one failed run with remaining 48/48
+  profitable → fail. Unit tests cover incomplete/pending/short-count/zero-valid/holdout/window
+  mismatch and rejections (malformed JSON, schema, duplicate/unknown config ids, hash mismatch,
+  summary inconsistency, oversized, bad status, missing provenance).
+- `python tests/qa_onthego_full.py` (unchanged, same static dist) → exit 0, **29 PASS checks**
+  (`qa_onthego_full.log`, `QA_ONTHEGO_RESULT {"passed": 29, ...}`): full existing browser flow
+  (snapshot vetting, export downloads, upload → IndexedDB, reload, mobile, 38 static requests,
+  zero `/api/`) still passes.
+- Final normal local build: `npm run build` → exit 0, **2211 modules**, built in 15.93 s,
+  root-base `dist/index.html` → `/assets/index-m6K8AQgw.js` (1,194.43 kB) and
+  `index-B38zs-fx.css` (49.66 kB). `public/static/` untouched. Dist is now the normal local
+  build — root must rebuild the static edition before publishing/deploying.
+
+### Known limits / notes
+
+- localStorage is per origin, browser profile and run id (`piplens.proof.<runId>`): not synced,
+  cleared with site data; a complete real manifest is ~208 KB here, so the parser allows up to
+  2 MB per file and quota/unavailable-storage errors show a readable alert (nothing attaches if
+  the save fails). Manifests attach manually to whatever run is selected — no provenance binding
+  beyond the run id; the window mismatch warning is the only mismatch guard. Re-attach a newer
+  manifest after the worker resumes; the stored copy is a snapshot.
+- Hashes and execution claims are what the worker manifest records, not independently reverified
+  by PipLens (no report files are available in the browser). Worker `gate_status` is
+  execution-integrity only. Historical holdout remains `not_certified` in the current manifest.
+- Existing report-only gates/caveats are unchanged; the proof override is rendered output only —
+  no engine/server changes, and the **Download JSON** button still exports the engine report.
+- Not run: the full Python engine test suite and local API mode browser QA (server/Python engine
+  untouched; this is a pure browser feature and static QA is the primary coverage). The global
+  `tests/qa_onthego_full.py` regression is green.
