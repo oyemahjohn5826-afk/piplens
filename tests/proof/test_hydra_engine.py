@@ -10,8 +10,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from proof.hydra_engine import (  # noqa: E402
-    HydraEngine, SPREAD, UnsupportedMode, _norm, _tick_quotes, _ts,
-    build_config, build_config_from_set, load_bars, run_backtest,
+    GHOSTS, MAX_SLOTS, SIDES, HydraEngine, SPREAD, Slot, UnsupportedMode, _norm, _tick_quotes,
+    _ts, build_config, build_config_from_set, load_bars, run_backtest,
 )
 from proof.setfile import read_set  # noqa: E402
 
@@ -112,6 +112,54 @@ class EngineUnitTests(unittest.TestCase):
         self.assertEqual(a["trades"], b["trades"])
         self.assertEqual(a["events"], b["events"])
         self.assertEqual(a["metrics"], b["metrics"])
+
+    def _trailing_engine(self, ticket=7, sid=11, side=0):
+        """Engine shell with one open GR-INB position (entry 100, SL 90, TP 120)."""
+        e = HydraEngine.__new__(HydraEngine)
+        e.ghosts = self.cfg["ghosts"]
+        e.slots = [[[Slot() for _ in range(MAX_SLOTS)] for _ in range(SIDES)] for _ in range(GHOSTS)]
+        s = e.slots[sid][side][0]
+        s.active, s.state, s.ticket = True, 2, ticket
+        s.entry, s.sl, s.tp, s.vol = 100.0, 90.0, 120.0, 0.01
+        s.logicalSL, s.peak = 90.0, 100.0
+        e.positions = {ticket: {"ticket": ticket, "sid": sid, "side": side, "entry": 100.0,
+                                "sl": 90.0, "tp": 120.0, "vol": 0.01, "open_time": 0, "comment": ""}}
+        e.trades, e.balance, e.closed_tickets, e.events, e.tick_stamp = [], 500.0, set(), [], 0
+        e._live_trades = {ticket: {"ticket": ticket, "strategy": e.ghosts[sid]["label"], "sid": sid,
+                                   "side": side, "volume": 0.01, "open_price": 100.0, "open_time": 0,
+                                   "close_time": None, "close_price": None, "profit": 0.0,
+                                   "balance_after": None, "comment": "", "exit_reason": "",
+                                   "entry_comment": ""}}
+        return e
+
+    def test_trailing_modify_failure_while_market_closed_falls_back_to_virtual_stop(self):
+        # 2025-05-08 22:05.. a GR-INB trail modify was rejected (closed session); the EA kept
+        # logicalSL and closed at market on the 23:05 reopen bid (oracle 3318.57), not at the SL.
+        e = self._trailing_engine()
+        e._manage_trailing(_ts("2025.05.05", "22:10"), 106.0, 106.5)
+        s = e.slots[11][0][0]
+        self.assertAlmostEqual(s.logicalSL, 104.7)       # 106.00 - 1.30
+        self.assertEqual(e.positions[7]["sl"], 90.0)      # broker SL NOT moved
+        self.assertEqual(s.sl, 90.0)
+        self.assertTrue(s.virt)
+        # A virtual-close attempt in the closed session is rejected too: still open.
+        e._manage_trailing(_ts("2025.05.05", "22:11"), 104.0, 104.5)
+        self.assertEqual(e.trades, [])
+        self.assertIn(7, e.positions)
+        e._manage_trailing(_ts("2025.05.05", "23:05"), 102.0, 102.5)
+        self.assertEqual(e.trades[-1]["close_price"], 102.0)  # market, not the 104.70 logical stop
+        self.assertEqual(e.trades[-1]["comment"], "virtual")
+        self.assertEqual(e.trades[-1]["profit"], 2.0)
+
+    def test_trailing_modify_works_in_open_session(self):
+        e = self._trailing_engine()
+        e._manage_trailing(_ts("2025.05.05", "12:00"), 106.0, 106.5)
+        s = e.slots[11][0][0]
+        self.assertAlmostEqual(s.logicalSL, 104.7)
+        self.assertEqual(e.positions[7]["sl"], 104.7)
+        self.assertEqual(s.sl, 104.7)
+        self.assertFalse(s.virt)
+        self.assertEqual(e.trades, [])
 
 
 if __name__ == "__main__":

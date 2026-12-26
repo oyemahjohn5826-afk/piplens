@@ -709,12 +709,20 @@ class HydraEngine:
                             if cand > s.logicalSL + EPS:
                                 s.logicalSL = cand
                                 if cand > cur_sl + EPS:
-                                    pos["sl"] = cand
-                                    s.sl = cand
-                                    s.virt = False
-                                    self._rec("TRAIL", sid, side, bid, cand, tp, s.vol,
-                                              s.ticket, s.comment, "broker")
-                        if s.virt and bid <= s.logicalSL + EPS:
+                                    if self._market_closed(now):
+                                        # Oracle: a modify during the closed session is rejected
+                                        # (market closed); the EA keeps logicalSL and goes virtual.
+                                        if not s.virt:
+                                            self._rec("TRAIL_VIRT", sid, side, bid, cand, tp, s.vol,
+                                                      s.ticket, s.comment, "rc=10018")
+                                        s.virt = True
+                                    else:
+                                        pos["sl"] = cand
+                                        s.sl = cand
+                                        s.virt = False
+                                        self._rec("TRAIL", sid, side, bid, cand, tp, s.vol,
+                                                  s.ticket, s.comment, "broker")
+                        if s.virt and bid <= s.logicalSL + EPS and not self._market_closed(now):
                             self._close_position(s.ticket, bid, now, "virtual")
                             s.closing = True
                             self._rec("VIRT_CLOSE", sid, side, bid, s.logicalSL, tp, s.vol,
@@ -728,12 +736,18 @@ class HydraEngine:
                             if cand < s.logicalSL - EPS:
                                 s.logicalSL = cand
                                 if cand < cur_sl - EPS:
-                                    pos["sl"] = cand
-                                    s.sl = cand
-                                    s.virt = False
-                                    self._rec("TRAIL", sid, side, ask, cand, tp, s.vol,
-                                              s.ticket, s.comment, "broker")
-                        if s.virt and ask >= s.logicalSL - EPS:
+                                    if self._market_closed(now):
+                                        if not s.virt:
+                                            self._rec("TRAIL_VIRT", sid, side, ask, cand, tp, s.vol,
+                                                      s.ticket, s.comment, "rc=10018")
+                                        s.virt = True
+                                    else:
+                                        pos["sl"] = cand
+                                        s.sl = cand
+                                        s.virt = False
+                                        self._rec("TRAIL", sid, side, ask, cand, tp, s.vol,
+                                                  s.ticket, s.comment, "broker")
+                        if s.virt and ask >= s.logicalSL - EPS and not self._market_closed(now):
                             self._close_position(s.ticket, ask, now, "virtual")
                             s.closing = True
                             self._rec("VIRT_CLOSE", sid, side, ask, s.logicalSL, tp, s.vol,

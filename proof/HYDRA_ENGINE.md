@@ -1,7 +1,9 @@
-# HYDRA HF replay engine and parity harness (first slice)
+# HYDRA HF replay engine and parity harness (two windows)
 
-Status: **EXACT parity on the requested smoke window (2025-05-01 → 2025-05-08, HF /
-InpTradingMode=0, base preset)** — trade-level and EA-event-level.
+Status: **EXACT parity on the original smoke window (2025-05-01 → 2025-05-08, HF /
+InpTradingMode=0, base preset)** — trade-level and EA-event-level. A fresh second
+window (2025-05-08 → 2025-05-22) is only **partially matched after one real fix —
+179/181 entries, 174/181 strict, verdict INCOMPLETE** (see "Generalization check" below).
 
 | | MT5 oracle report | Python replay |
 |---|---:|---:|
@@ -20,6 +22,80 @@ Verdict recorded in the evidence JSON: `EXACT_PARITY`.
 
 This is **one window, one mode, one preset**. It is not a general proof about HYDRA,
 other periods, other brokers/spreads, or the newer EA source. Do not present it as more.
+
+## Generalization check: fresh second MT5 window (2025-05-08 → 2025-05-22)
+
+Same preset (sha256 `5bd52286…`), same pinned oracle expert build (sha256 `16440e9f…`, commit
+`13f9f68`) and same settings as the original smoke run (XAUUSD M30, deposit 500, leverage 500,
+seed 20261226, model 1, execution 239, timeout 600). This is a **new real MT5 base run** made with
+`proof.run_proof --limit 1` (only base ran; the other 48 configs remain pending) in
+`proof/results/parity-window-2025-05-08_2025-05-22/` (gitignored). Report `reports/base.htm`,
+sha256 `58b5a22f1dbadab116649132a7e4edc308f18d9947d2327b3b9d3a6819f94d03`; manifest
+`proof/results/parity-window-2025-05-08_2025-05-22/manifest.json`. No MT5 is needed to re-run
+parity: the report and manifest are on disk.
+
+| 2025-05-08 → 2025-05-22 | MT5 oracle report | Python replay (after fix) |
+|---|---:|---:|
+| trades | 181 | 180 |
+| net profit | +$422.40 | +$424.44 |
+| gross profit / loss | 797.58 / −375.18 | 798.63 / −374.19 |
+| profit factor | 2.13 | 2.13 |
+| win rate | 62.43 % | 62.78 % |
+| final balance (from $500; report summary) | $922.40 | $924.44 |
+| open positions at end | 0 | 0 |
+| entries matched (side, open time, open price, volume) | — | **179 / 181 (98.90 %)** |
+| strict trades matched (above + close time, close price) | — | **174 / 181 (96.13 %)** |
+| verdict | — | **INCOMPLETE** |
+
+First divergence after the fix (index 85 by close time): GR-SWB SELL 0.03 opened 2025-05-14
+04:01:20 @ 3227.82 — oracle close 04:01:40 @ 3228.15, replay close 04:01:20 @ 3228.15. Same
+entry, same close price, same profit (−0.99); only the close timestamp differs.
+
+`exits_matched_among_entries` in the parity JSON counts close (time, price) pairs only among
+entry-matched trades (174 here; not a separate 100 % claim). The harness
+`metrics.oracle.final_balance` is the `balance_after` of the last row after sorting by close
+time; when several trades share a close timestamp that is not the report's final balance
+(903.40 here). Use the report summary balance quoted above.
+
+### Fix found from window 2: trailing modify / virtual close during the broker-closed session
+
+Before the fix the same window was 175 entries / 169 strict, simulated net +$444.64, and the
+first divergence was GR-INB BUY 0.02 opened 2025-05-08 20:27:40 @ 3311.17: oracle closed
+23:05:00 @ **3318.57** (+$14.80); the replay closed 23:05:00 @ 3322.68 (+$23.02).
+
+* 3318.57 is exactly the 23:05:00 reopen tick bid (M1 open 3318.58 − 0.01), not a stop level.
+* `ManageTrailing()` updates `logicalSL` and calls `PositionModify`. While the broker session is
+  closed (server hour 22 and 23:00–23:04; see `_market_closed`) that modify is rejected
+  ("market closed"). The EA then sets `s.virt = true` and keeps the old broker SL. Its
+  virtual-close branch calls `PositionClose`, which also fails while closed, and succeeds at the
+  first reopen tick (23:05:00) at that tick's bid. The replay had assumed every modify succeeded,
+  so its broker SL was hit at 3322.68 instead.
+* Fix in `proof/hydra_engine.py::_manage_trailing`: while `_market_closed(now)`, a would-be SL
+  modify sets `s.virt` (logs `TRAIL_VIRT` once per failure episode) and leaves `pos["sl"]` / `s.sl`
+  unchanged; the virtual-close branch runs only when `not _market_closed(now)`. After the fix the
+  GR-INB trade matches exactly (close 3318.57, +14.80), window 2 moves 175→179 entries and
+  169→174 strict, simulated net 444.64→424.44, and the original week stays EXACT_PARITY 95/95.
+* Regression tests: `tests/proof/test_hydra_engine.py` →
+  `test_trailing_modify_failure_while_market_closed_falls_back_to_virtual_stop` and
+  `test_trailing_modify_works_in_open_session`.
+
+### Known remaining divergences (window 2, not fixed this round)
+
+* Oracle entry with no replay entry: GR-SWB SELL 0.03 2025-05-14 04:04:40 @ 3227.82 (oracle
+  closes 04:04:59 @ 3228.15, −$0.99).
+* Same entry, volume differs: GR-ASR BUY 2025-05-20 08:52:40 @ 3231.11 — oracle 0.03, replay
+  0.04 (close time/price the same; profit 5.55 vs 7.40).
+* Entry-matched, close timestamp only: GR-SWB 2025-05-14 04:01:20 (oracle 04:01:40, replay
+  04:01:20; the first divergence above) and 12:18:59 (oracle 12:19:00); GR-LDN BUY 2025-05-18
+  23:10:00 (oracle 23:10:20). Same close prices/profits.
+* Exit attribution swapped between two same-price/same-volume sells: GR-DPV (opened
+  2025-05-14 12:36:40) and GR-MAJ (12:37:40). Oracle: DPV closes 12:39:59 @ 3201.16, MAJ
+  12:38:40 @ 3203.17; the replay attributes those closes the other way round.
+* Hypothesis only (not fixed/proven): some close-time gaps look like same-tick fill→SL/TP
+  ordering (the replay checks newly opened positions' SL/TP in the same tick as the fill, the
+  oracle seems to do it on the next tick). This was **not** changed.
+* Event-level parity was NOT evaluated for window 2 (no recorder trace was produced); the
+  731-event match applies to window 1 only.
 
 ## Important: the oracle was produced by an older EA build than `src` HEAD
 
@@ -49,9 +125,12 @@ the changed rules is a separate task (the two builds are not expected to match).
 |---|---|
 | `proof/hydra_engine.py` | deterministic, pure-Python replay of the HF (GR) EA path. `build_config*`, `load_bars`, `run_backtest(config, bars)`, CLI. |
 | `proof/hydra_parity.py` | loads the oracle report through `ingest_mt5.parse_html_report` + `reconstruct_trades`, compares trades, writes `parity.json`. CLI `python -m proof.hydra_parity`. |
-| `tests/proof/test_hydra_engine.py` | tick path / quote convention, preset geometry, sizing, session rules, short-replay determinism. |
+| `proof/hydra_parity_suite.py` | runs every saved oracle window through `run_parity`, writes aggregate evidence; no MT5 launched. CLI `python -m proof.hydra_parity_suite`; exits 1 if any window is not `EXACT_PARITY`. |
+| `tests/proof/test_hydra_engine.py` | tick path / quote convention, preset geometry, sizing, session rules, short-replay determinism, window-2 virtual-trail regressions. |
 | `tests/proof/test_hydra_parity.py` | metric formulas, match/mismatch/missing-trade reporting, real report parse (95 trades), **end-to-end exact-parity regression**. |
+| `tests/proof/test_hydra_parity_suite.py` | aggregate pass/fail logic (a non-exact window is never hidden). |
 | `proof/results/hydra-parity/parity.json` | evidence (gitignored), regenerated by the command below. |
+| `proof/results/hydra-parity/suite/parity_suite.json` | two-window aggregate evidence (gitignored); per-window payloads in `suite/<id>/parity.json`. |
 
 ## Commands
 
@@ -64,13 +143,17 @@ python -m proof.hydra_parity
 python -m proof.hydra_engine --preset tests/proof/fixtures/HYDRA_Rebuild_Mode0_HighFrequency_orig0652.set `
   --bars-dir ..\..\hydra-breakout-scalper\_data --from 2025-05-01 --to 2025-05-08 --out proof\results\hydra-parity\engine.json
 
+# both saved windows (original exact + window 2 partial); no MT5 needed
+python -X utf8 -m proof.hydra_parity_suite
+
 # tests
 python -X utf8 -m unittest tests.proof.test_hydra_engine tests.proof.test_hydra_parity -v
 python -X utf8 -m unittest discover -s tests/proof -p "test_*.py" -v
 ```
 
-Measured on 2026-12-26: new HYDRA tests 20/20 OK in ~14 s; full `tests/proof` suite
-68/68 OK in ~17 s. Results include the full-week replay test.
+Measured on 2026-12-26 after the virtual-trail fix: HYDRA engine+parity tests 22/22 OK in
+~14 s; suite tests 3/3 OK; full `tests/proof` suite 136/136 OK in ~74 s. Results include
+the full-week replay test.
 
 Default paths in `hydra_parity.py`: report
 `proof/results/smoke-2025-05-01_2025-05-08/reports/base.htm`, preset
@@ -95,9 +178,12 @@ Default paths in `hydra_parity.py`: report
   this build), SWB staircase (`FillSwbGrid`, 240 h confirmation horizon, 30-lot
   side cap, priority OPEN checks), pending-lot budget, `MarkCode` is only a cosmetic
   seeded random code.
-* Trailing exactly as the old build: no step gate, no hour-22 block, update
-  `logicalSL` on any 1-cent improvement, modify the broker SL, virtual-stop branch
-  (never reached in this window). ATR break-even is off in the base preset.
+* Trailing as the old build: no step gate in an open session, update `logicalSL` on any
+  1-cent improvement and modify the broker SL. While `_market_closed(now)` a modify is
+  rejected: logicalSL still moves, `s.virt` is set, the broker SL is unchanged, and a
+  virtual close succeeds only after the reopen tick. This branch is never reached in
+  window 1 but fires in window 2 (the GR-INB 2025-05-08 fix). ATR break-even is off in
+  the base preset.
 * Sizing `equity / BalanceRef * FixedLot` floored to 0.01 lots, equity = balance +
   floating P&L at the current bid/ask, contract 100.
 * Time/session rules: blackout h22/h00 and 00:00–01:14; daily 01:15 block; Friday
@@ -139,6 +225,10 @@ recorder trace (`InpRecordData=true` copy of the base INI; CSV saved at
    the EA request tick was 15:00:00 (price/P&L identical). That 5 s is applied to
    EA market closes only; SL/TP exits use the tick time.
 7. No commission/swap in the oracle deals; not modelled.
+8. Trailing `PositionModify` / virtual `PositionClose` calls during the closed session
+   (hour 22, 23:00–23:04) are rejected; the EA keeps the old broker SL, keeps updating
+   `logicalSL`, retries the close each tick, and closes at the first reopen tick's market
+   price (window 2: GR-INB close 23:05:00 @ 3318.57 = reopen bid, not its 3322.68 SL).
 
 After these rules the replay's event stream matches all **731** oracle recorder
 events (PLACE 212, CANCEL 97, FILL 95, TRAIL 150, EXIT 95, REARM 55, PLACE_FAIL 20,
@@ -154,8 +244,10 @@ numbers and random comment codes. Comparison script: `proof/results/hydra-parity
   `build_config` raises `UnsupportedMode` for non-zero mode. Not ported.
 * Risk shields that are off in the base preset (ZoneRisk, prop guard, daily-loss,
   shock guard, ATR break-even) are not ported; `SpreadOK`, news, sessions are.
-* No claim for other windows/presets; the newer `src` HEAD rules; other spreads,
-  brokers or tick models; live trading; forward tests.
+* Generalisation is still narrow: only these two May-2025 windows were checked and
+  window 2 is not exact (see remaining divergences). No claim for other periods/presets,
+  the newer `src` HEAD rules, other spreads, brokers or tick models; live trading;
+  forward tests; event-level parity for window 2.
 * Performance: ~7 s for the week (27.5k OHLC ticks) in plain Python — right for one
   week/neighbour checks, not optimised with numba for multi-year altered-history
   reruns.
@@ -172,5 +264,8 @@ numbers and random comment codes. Comparison script: `proof/results/hydra-parity
    were changed after 13f9f68 before targeting current `src`.
 
 Evidence: `proof/results/hydra-parity/parity.json` (oracle report sha256
-`d241c2c4cb15c2c8…`; preset sha `5bd52286…`), `simulated_trades.json`,
-`tests_all.log`, `trace_compare.log`.
+`d241c2c4cb15c2c8…`; preset sha `5bd52286…`), `parity-2025-05-08_2025-05-22.json`,
+`suite/parity_suite.json`, `proof/results/parity-window-2025-05-08_2025-05-22/manifest.json`
+(report sha256 `58b5a22f…`), `hf-tests-postfix.log`, `all-proof-tests-postfix.log`,
+`simulated_trades.json`, `tests_all.log`, `trace_compare.log` (all under
+`proof/results/hydra-parity/` unless noted).
