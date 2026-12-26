@@ -399,3 +399,74 @@ Run: `python -m proof.hydra_parity` (gitignored evidence in
 `proof/results/hydra-parity/parity.json`); tests in
 `tests/proof/test_hydra_engine.py` and `tests/proof/test_hydra_parity.py`.
 This section only documents the harness; it does not change the worker/UI.
+
+## Altered-history replay stress (`proof/altered_history.py`, 2026-12-26)
+
+A synthetic-history stress test of the parity-tested HYDRA HF engine: **not OOS data,
+not a real future, not a forecast**. One hundred altered M1 paths are replayed through
+the unmodified `proof.hydra_engine.run_backtest` with the same HF fixture/config.
+
+**Method.** Within each server/UTC day of the 2025-05-01..2025-05-08 parity window
+(6,872 M1 bars across six dates), each bar is reduced to its log open→close return and
+its log high/low excursions relative to the open. A stationary block bootstrap draws
+geometric-length blocks (mean 30 M1 bars = 30 minutes; uniform circular start within the
+same day; blocks never cross days) and rebuilds the day: the first open is anchored to
+that day's original first open, every later open equals the previous reconstructed
+close, high/low are the open times the source excursion factor, and OHLC are rounded to
+cents. That rounding cannot break OHLC validity: for each bar high ≥ max(open, close) ≥
+min(open, close) ≥ low > 0. Timestamps, bar count, gaps and the session/news clock are
+unchanged; only M1 is altered (the supplied M15/H1/H4/D1 pivot bars stay original).
+Paths use independent PCG64 streams from `SeedSequence(seed, spawn_key=(path, attempt))`.
+A candidate is retried if its M1 fingerprint equals the base window or an earlier path,
+so all 100 are distinct and the base is not one of them (all attempts = 0 here).
+
+**Command** (from `fxblue-app`; defaults are the parity fixture/window, 100 paths, seed
+20261226 and up to 4 workers):
+
+```powershell
+python -X utf8 -m proof.altered_history `
+  --config tests/proof/fixtures/HYDRA_Rebuild_Mode0_HighFrequency_orig0652.set `
+  --bars-dir ..\..\hydra-breakout-scalper\_data `
+  --paths 100 --seed 20261226 --workers 4 `
+  --out proof\results\hydra-altered-history\altered_evidence.json
+```
+
+**Real run** (2026-12-26; evidence and log are local/gitignored):
+`proof/results/hydra-altered-history/altered_evidence.json`, `altered_run.log`.
+
+| quantity | value |
+|---|---|
+| window (end exclusive) | 2025-05-01 .. 2025-05-08, 6,872 M1 bars |
+| base (untouched bars) | 95 trades, net +$69.37, PF 1.32, win rate 49.47%, final $569.37 |
+| altered paths | 100 distinct (base excluded), seed 20261226 |
+| profitable paths (net > 0) | **93 / 100 (93.00%)** |
+| net worst / median / best | **−$129.61 / +$145.49 / +$922.23** |
+| gate at `required_profitable_pct = 100` | **FAIL** (7 losing paths) |
+| runtime | 310.9 s (4 workers; wall 311.6 s) |
+
+The seven non-profitable paths are 16, 22, 25, 29, 30, 31 and 51 (nets −106.79,
+−106.05, −50.03, −43.80, −114.86, −129.61, −45.08). At the default 100% gate the
+proof does **not** pass; a 93% threshold would pass (`--required-profitable-pct 93`).
+
+**Evidence (`piplens.proof.altered_history/1`).** Includes engine/preset/bar-file
+SHA-256s, window, seed, method details, base metrics, all 100 `path_results` (trades,
+net/gross, PF, win rate, max drawdown and pct, final balance, open positions, price
+range, M1 fingerprint, elapsed), `profitable_count`/`profitable_pct`,
+`worst_net`/`median_net`/`best_net`, `required_profitable_pct`, `pass`, runtime and
+scope lines. PF is `null` only when gross loss is zero (not hit here);
+`max_drawdown` is derived from the closed-trade balance curve (deposit then each
+trade's `balance_after`), not floating/intrabar MT5 equity drawdown. Base max drawdown
+on that basis is 98.18 (16.00%). The CLI exits 0 when the run completed and evidence
+was written; read `pass` in the JSON. `run_altered_history(config, bars, paths=100,
+seed=20261226)` is the library entry point; `workers > 1` uses a spawn pool (a one-day
+serial vs 3-worker check gave identical path results).
+
+**Limits.** Synthetic replay tests, not out-of-sample/real-future evidence. Only M1 is
+altered; M15/H1/H4/D1 pivot bars stay original, so this is a path-resampling stress on
+a partially fixed history, not a fully rebuilt multi-timeframe market. One week, one
+preset, one engine slice; no generalization claim. Passing or failing is conditional on
+this alteration model (30-bar mean blocks, per-day resampling, day-anchored opens).
+Tests: `tests/proof/test_altered_history.py` (19 tests); the full proof suite was 87
+tests OK and `python -X utf8 -m proof.hydra_parity` re-confirmed EXACT_PARITY (95
+trades, net 69.37, PF 1.32) after the change. Logs: `tests_all.log`, `parity_after.log`,
+`tdd_red.log`, `tdd_green_attempt1.log` under `proof/results/hydra-altered-history/`.
