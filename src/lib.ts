@@ -2,6 +2,7 @@ export type TabKey = 'overview' | 'analysis' | 'stats' | 'risk' | 'vetting' | 'w
 export type RunSummary = {
   id: string; name: string; strategy: string; symbol: string; timeframe: string; from_date: string; to_date: string;
   net_profit: number; total_return_pct: number; profit_factor: number; trades: number; win_rate: number; max_dd_pct: number;
+  source?: 'snapshot' | 'uploaded'
 }
 export type RunPayload = {
   id: string; name: string; source_name: string; source_format: string; sha256: string; ingested_at: string;
@@ -56,19 +57,54 @@ export const staticAsset = (path: string): string => {
 }
 
 export const apiGet = async <T,>(url: string): Promise<T> => {
-  let target = url
-  if (STATIC_MODE) {
-    const path = url.split(/[?#]/)[0]
-    let file = ''
-    const vet = /^\/api\/runs\/([^/]+)\/vet$/.exec(path)
-    const run = /^\/api\/runs\/([^/]+)$/.exec(path)
-    if (path === '/api/runs') file = 'runs.json'
-    else if (vet) file = `vet/${vet[1]}.json`
-    else if (run) file = `runs/${run[1]}.json`
-    if (!file) throw new Error(`${url} is not available in the static snapshot`)
-    target = staticAsset(file)
+  if (!STATIC_MODE) {
+    const r = await fetch(url)
+    if (!r.ok) throw new Error(`${r.status} ${r.statusText} — ${await r.text()}`)
+    return r.json()
   }
-  const r = await fetch(target)
-  if (!r.ok) throw new Error(`${r.status} ${r.statusText} — ${await r.text()}`)
-  return r.json()
+  const path = url.split(/[?#]/)[0]
+  if (path === '/api/runs') {
+    const r = await fetch(staticAsset('runs.json'))
+    if (!r.ok) throw new Error(`Could not load the built-in snapshot run list (${r.status} ${r.statusText})`)
+    const data = await r.json() as { runs?: RunSummary[] }
+    const snapshot: RunSummary[] = (data.runs || []).map(run => ({ ...run, source: 'snapshot' as const }))
+    let uploads: RunSummary[] = []
+    try {
+      const { listUploadedRunSummaries } = await import('./engine/uploadStore')
+      uploads = await listUploadedRunSummaries()
+    } catch {
+      uploads = [] // no usable IndexedDB: the snapshot still works; importing shows the storage error
+    }
+    const uploadedIds = new Set(uploads.map(run => run.id))
+    return { runs: [...uploads, ...snapshot.filter(run => !uploadedIds.has(run.id))] } as T
+  }
+  const vet = /^\/api\/runs\/([^/]+)\/vet$/.exec(path)
+  if (vet) {
+    const id = decodeURIComponent(vet[1])
+    if (!id.startsWith('web-')) {
+      const r = await fetch(staticAsset(`vet/${id}.json`))
+      if (r.ok) return r.json()
+    }
+    // Uploaded runs (and any snapshot run without a precomputed report) are evaluated in the page.
+    const { evaluateInBrowser } = await import('./engine/browserVetting')
+    return (await evaluateInBrowser(id)) as T
+  }
+  const run = /^\/api\/runs\/([^/]+)$/.exec(path)
+  if (run) {
+    const id = decodeURIComponent(run[1])
+    const uploadedId = id.startsWith('web-')
+    if (!uploadedId) {
+      const r = await fetch(staticAsset(`runs/${id}.json`))
+      if (r.ok) return r.json()
+    }
+    try {
+      const { getUploadedRun } = await import('./engine/uploadStore')
+      const stored = await getUploadedRun(id)
+      if (stored) return stored as T
+    } catch (error) {
+      if (uploadedId) throw error
+    }
+    throw new Error(`Run "${id}" was not found in the built-in snapshot or in this browser's saved uploads.`)
+  }
+  throw new Error(`${url} is not available in the browser edition`)
 }

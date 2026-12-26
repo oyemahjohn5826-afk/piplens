@@ -10,6 +10,12 @@ __pycache__/
 # logs and local backups
 *.log
 /backups/
+/tests/engine/artifacts/
+/tests/engine/_synthetic_cases.json
+/tests/engine/_ts_out.json
+/tests/engine/engine_parity_report.json
+/vetting_ts_qa.json
+/vetting_ts_winner_report.json
 
 # local-only data, raw reports and generated exports (NOT public/static)
 /data/

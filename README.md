@@ -11,30 +11,52 @@ performance view, instrument/direction/time breakdowns, calendar return
 matrix, risk ratios, embeddable widget cards and spreadsheet export. This is an
 independent implementation and is not affiliated with or endorsed by FX Blue.
 
-### GitHub Pages static edition
+### GitHub Pages browser edition ("on the go")
 
-A hosted, **public and read-only** edition is live at
-<https://oyemahjohn5826-afk.github.io/piplens/>. It needs no FastAPI server, SQLite or Node
-at runtime: the SPA reads a committed snapshot under `public/static/`. The repository is
-public because GitHub Pages on this account requires a public repository.
+The hosted browser edition is live at <https://oyemahjohn5826-afk.github.io/piplens/>. It needs
+no FastAPI server, SQLite or Node at runtime: the SPA ships the MT5 parser, analytics, vetting
+engine and Excel/CSV exporter to the page. The repository is public because GitHub Pages on
+this account requires a public repository. (Cloudflare deploy is not configured — no auth —
+so the app is hosted on GitHub Pages only.)
 
-- **Works on the hosted snapshot:** all stored runs (19 in this snapshot), **Overview ·
-  Analysis · Stats · Risk**, the **default** seven-gate Vetting report for each run,
-  **Widgets** (including standalone widget URLs) and the pre-built **Excel/CSV downloads**
-  (`workbook.xlsx`, trades, summary, monthly, symbols).
-- **Local edition only:** importing new MT5 reports, drop-folder ingestion/watcher, and
-  changing vetting thresholds or re-running custom simulations. The snapshot is frozen at
-  build time — it does not update itself, and nothing shown is live trading data.
+- **Works in the hosted browser edition:** all 19 built-in snapshot runs plus your own MT5
+  Strategy Tester reports (`.html` / `.htm` / `.xml` / `.csv`, up to 100 MB, parsed in the
+  browser); every tab — **Overview · Analysis · Stats · Risk · Vetting · Widgets · Excel**;
+  configurable seven-gate **Vetting** re-run in the browser; browser-built
+  **Excel/CSV downloads** (`workbook.xlsx`, trades, summary, monthly, symbols) for both
+  snapshot and uploaded runs; and standalone widget URLs for either kind of run.
+- **Saved only on this device:** uploaded report payloads are stored in this browser's
+  IndexedDB (`piplens-browser-edition` → `runs`); the selected run id lives in localStorage.
+  Reports are parsed in your browser and never uploaded to a server or the public repo.
+  Uploads are not synced across devices or browsers, and clearing site data loses them.
+  Vetting form inputs and results are kept in memory for the open tab only — they reset on
+  reload; only the uploaded report payload itself is persisted. Exports are built on demand.
+- **The built-in snapshot is still static:** the 19 stored runs and their precomputed default
+  vetting reports/exports under `public/static/` are generated at build time. Uploaded runs
+  are layered on top in the selector (e.g. `19 snapshot + 1 uploaded`). The snapshot is frozen
+  until rebuilt, and nothing shown is live trading data.
+- **Shared gates, different PRNG:** Vetting uses the same gates and report-only limits in both
+  editions, but browser simulations use a deterministic JS PRNG, so sample values (for example
+  worst noise net or Monte Carlo worst path) may differ slightly from the Python local edition.
+  Verdicts and gate statuses match on the verified sample. For a built-in snapshot run the tab
+  opens the precomputed Python report; clicking **Run vetting** recomputes in the browser with
+  the form values, exactly as it already does for uploaded runs.
+- **Local edition only:** drop-folder ingestion/watcher, the loopback import server, SQLite
+  store and `/api/*` endpoints. The browser edition makes no `/api/` or `/api/info` calls and
+  does not poll.
 - **Refresh the snapshot:** run `python build_pages_data.py` (reads the local SQLite store
-  through the existing ingest/exporter/vetting modules and rebuilds `public/static/`), commit
+  through the ingest/exporter/vetting modules and rebuilds `public/static/`), commit
   `public/static/`, and push to `main`. The `.github/workflows/pages.yml` workflow installs
   Node only and deploys `dist/` to Pages. The generator strips local path fields, refuses to
   publish local absolute paths / sensitive fields / non-strict JSON, and never copies raw
   HTML reports, the SQLite DB or logs. No Python runs in CI.
-- **Local static QA:** `VITE_STATIC=1 VITE_BASE=./ npm run build:pages` then
-  `python tests/qa_static_pages.py` (serves the built `dist` at `/piplens/` with a plain local
-  HTTP server and checks there are zero `/api/` requests). In PowerShell set the env vars
-  first: `$env:VITE_STATIC="1"; $env:VITE_BASE="./"; npm run build:pages`. Rebuild normally
+- **Browser QA:** `VITE_STATIC=1 VITE_BASE=./ npm run build:pages` then
+  `python tests/qa_onthego_full.py` (or the compatibility entry
+  `python tests/qa_static_pages.py`, which now delegates to it). It serves the built `dist` at
+  `/piplens/` with a plain local HTTP server and checks upload → IndexedDB, reload persistence,
+  browser vetting, all browser-built downloads, snapshot runs, mobile layout and zero `/api/`
+  requests. In PowerShell set the env vars first:
+  `$env:VITE_STATIC="1"; $env:VITE_BASE="./"; npm run build:pages`. Rebuild normally
   (`npm run build`) to restore the local edition in `dist/`.
 
 ### v0.3.0 — report-only Vetting pipeline
@@ -347,7 +369,9 @@ and position-id XML each reproduce the same 1,101 trades and net — run:
   late-fill cost proxy, Monte Carlo skip+resample and the stored parameter
   neighbourhood. Shows verdict/counts, seed-sample distributions, gate methods
   and limits, peer settings, and explicit "What this does not prove" caveats.
-  POST config edits/re-run and JSON download are in the tab. See the v0.3.0
+  POST config edits/re-run and JSON download are in the tab. The local edition posts the
+  form to the API; the hosted browser edition evaluates the same TS engine in the page
+  (browser PRNG, same gates/statuses) and downloads JSON client-side. See the v0.3.0
   section above for formulas, defaults, endpoints and completion steps.
 
 ### Widgets
@@ -364,11 +388,16 @@ and position-id XML each reproduce the same 1,101 trades and net — run:
   1. `Summary Metrics` — metadata + 50 core/drawdown/risk metrics
   2. `Monthly Returns` — year/month/net/return%/trades/wins/win%/balances
   3. `Symbol Breakdown` — trades, long/short, wins/losses, net, pips, PF, gross
-  4. `Full Cleaned Trade List` — all trades, all fields, running balance
-  (frozen header, filters, number formats).
+  4. `Full Cleaned Trade List` — all trades, all fields, running balance.
+  The local Python exporter styles the workbook (frozen header, filters, number
+  formats). The hosted browser edition builds the same four sheets, rows and data
+  on-device with SheetJS (unstyled, larger file), and its CSV bytes match the
+  Python exporter.
 - **Download trades CSV**, plus Summary CSV / Monthly CSV / Symbol CSV links.
-- Import-now upload button (raw local file → `/api/import`, no network outside
-  the machine) and drop-folder command reference.
+- Import-now upload button and drop-folder command reference (local edition only).
+  Local mode posts the raw file to `/api/import`; in the hosted browser edition the
+  same button parses in the page with the shared import flow and saves the payload to
+  this browser's IndexedDB. The drop-folder/watcher panel is not shown there.
 
 ## 5. Local API
 

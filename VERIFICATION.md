@@ -254,3 +254,153 @@ Hosted deployment was **not** run by Vision; this record covers the local static
 - **Deployment:** GitHub Actions workflow `Deploy PipLens to GitHub Pages` ran on push. Initial run `51480080984` completed with both `build` and `deploy` jobs successful (`build: completed success`, `deploy: completed success`). Pages is configured with `build_type: workflow`.
 - **Live browser QA (direct against the public Pages URL, no local servers used):** `_tmp/qa_public_pages.py` → **10/10 checks passed**, 9 network requests, all GET to `oyemahjohn5826-afk.github.io/piplens/`, zero `/api/` requests, zero requests to `:8000` or `:5173`, zero page/console errors. Verified public Vetting REJECT 5/1/1 and all seven gates from static JSON, return-compounded Monte Carlo, static read-only notice with no policy form, public `workbook.xlsx` download (163,453 bytes, valid PK zip), Overview winner metrics, 19-run selector switch, Vetting after run switch, and 390px mobile view with no horizontal overflow.
 - **Hosted limits:** read-only frozen snapshot; importing reports, drop-folder ingestion and custom Vetting threshold reruns remain local-edition features. Refresh the snapshot by re-running `python build_pages_data.py` and pushing `public/static/`; the workflow rebuilds and redeploys automatically.
+
+---
+
+## On-the-go browser edition — full upload, vetting and exports (v0.3.0, 2026-12-24, Vision)
+
+This section supersedes the earlier "read-only" hosted-edition statements above. Deployment of this
+build (commit/push, Pages run, live public URL QA) was **not** performed by Vision — root owns it.
+Everything below ran locally on the built `dist` only.
+
+### What changed (integration)
+
+- New `src/engine/uploadStore.ts`: tiny IndexedDB wrapper (DB `piplens-browser-edition` v1, store
+  `runs`, keyPath `id`). Saves the full JSON-safe `RunPayload`; `getUploadedRun`,
+  `listUploadedRunSummaries` (Python `list_runs()` shape + `source: 'uploaded'`),
+  `deleteUploadedRun`; clear error when IndexedDB is unavailable/quota-blocked.
+- New `src/engine/importFlow.ts`: `importReportFile(file)` validates extension/100 MB limit, reads
+  bytes, calls the verified `buildRunFromFile`, saves to IndexedDB, returns the run; errors are
+  wrapped with the file name and a readable cause.
+- New `src/engine/browserVetting.ts`: `evaluateInBrowser(runId, overrides?)` loads the run and
+  only same strategy/symbol/timeframe/from_date/to_date peers (filtered from `/api/runs` summaries
+  before fetching payloads) then calls `evaluateVetting`.
+- `src/lib.ts` static `apiGet`: `/api/runs` = uploaded summaries (newest first) + snapshot list
+  (deduped by id); `/api/runs/<id>` = snapshot JSON unless `web-*` (then IndexedDB, with upload
+  fallback for other ids); `/api/runs/<id>/vet` = precomputed snapshot JSON when present, else
+  browser evaluation. Local mode still uses plain `fetch`/the FastAPI endpoints unchanged.
+- `App.tsx`: Import report + hidden file input now render in both modes. Static import uses
+  `importReportFile`, refreshes the selector, selects the new run, switches to Overview and shows a
+  success status; errors are a visible dismissible alert. Static copy is online/browser-edition
+  (badge `Online edition · saved on this device`, footer `browser edition · uploads saved on this
+  device · no server required`), selector shows `19 snapshot + N uploaded`, uploaded runs are
+  labelled `Uploaded on this device`, loading/failure/empty-state copy no longer says read-only.
+  No static polling, no `/api/info`.
+- `ExcelTab.tsx`: static mode shows an honest on-device note plus the browser-upload card (shared
+  import helper, then `onUploaded(id)`); the drop-folder/watcher panel is local-only. Static hero
+  and card buttons (same visual classes) call `downloadExport(run, kind)` lazily for all five
+  files on both snapshot and uploaded runs; local mode keeps its `/api/runs/<id>/export...` links.
+- `Vetting.tsx`: static mode renders the full 11-field stress form and **Run vetting**; submit
+  lazily loads `evaluateInBrowser(run.id, payload)` (after yielding so the busy state paints);
+  uploaded runs compute their initial report on load (via `apiGet`), snapshot runs keep their
+  precomputed default report until re-run; JSON download unchanged. Added the browser-PRNG note
+  and "Uploaded on this device" chip; removed the read-only notice/no-form branch.
+- `Widgets.tsx`: browser-edition wording; snapshot wording removed for static. Standalone widget
+  URLs already load via `apiGet`, so uploaded `web-*` ids now work from IndexedDB.
+- `public/static/**` untouched (19-run snapshot, precomputed vetting and exports still present
+  for compatibility). No server/Python/API changes. No new dependencies. Version stays 0.3.0.
+
+### Engine tests (unchanged engines, rerun)
+
+- `node --test tests/engine/mt5.node.test.ts` → **16 pass, 0 fail**.
+- `node --test tests/engine/vetting.node.test.ts` → **21 pass, 0 fail**.
+- `python tests/engine/crosscheck_synthetic.py` → 4/4 MATCH cases, `SYNTHETIC_CROSSCHECK PASS`, exit 0.
+- `python tests/engine/run_engine_tests.py` → **passed=85 failed=0** (harness 4,796 ms); HTML/CSV/XML
+  = 1,101 trades, net 870,322.98, PF 4.29; exports byte-identical to the Python oracle after BOM;
+  browser workbook 957,100 B with the four reference sheets/rows. Known single metadata diff in
+  each format: `metadata.modeling_quality` comes from the HTML as "Not specified in HTML report"
+  versus a stored "Every tick based on real ticks" reference value (also noted in the harness as a
+  known snapshot difference). No gate/analytics numbers differ.
+- `npm run types` (`tsc --noEmit`) → exit 0.
+
+### Static build + full browser QA (`tests/qa_onthego_full.py`, log `qa_onthego_full.log`)
+
+- `VITE_STATIC=1 VITE_BASE=./ npm run build:pages` (TEMP/TMP=`.tmp`) → exit 0, Vite 6.4.6,
+  2,209 modules, 13.40 s. `dist/index.html` uses relative `./assets/index-cFwYSEOG.js`; CSS
+  46.47 kB. Main JS 1,174.48 kB (324.65 kB gzip) plus lazy chunks `importFlow-*.js` 35.59 kB,
+  `browserVetting-*.js` 28.86 kB, `exports-*.js` 290.37 kB (xlsx loads only on a download click).
+- `python tests/qa_onthego_full.py` → **exit 0, 29 PASS checks**, dist-only static server at
+  `http://127.0.0.1:<ephemeral>/piplens/`, Chrome headless 1600×1100 desktop + 390×844 mobile,
+  fresh contexts. **38 requests total (desktop 32 + mobile 6): all GET on that host/prefix,
+  0 `/api/`, 0 POST, 0 `:8000`/`:5173`, 0 external hosts, 0 `/static/exports/` fetches,
+  0 page/console errors.** Browser vetting fetched exactly the two matching snapshot peer
+  payloads (`...uniform074-full-4d7ec5`, `...uniform075-full-6bdbcf`). The old
+  `tests/qa_static_pages.py` is now a thin compatibility entry that runs this suite (its old
+  read-only expectations were stale and replaced).
+- Snapshot winner: 7 gates, REJECT 5/1/1, expected statuses; precomputed headline still shows the
+  Python values (+$493,379 worst noise, 10.42× holdout PF, Worst path +$22,428, 3/49 grid), both
+  Recharts histograms render, caveats present. Static form has all 11 inputs + Run vetting; the
+  read-only notice is gone; browser note text verified. Holdout % → 25 + Run vetting recomputed in
+  **0.7–0.9 s**: holdout **275 trades** / train 826, last 25%, statuses still REJECT 5/1/1;
+  downloaded JSON 75,934 B, strict JSON, holdout_pct 25, holdout trades 275.
+- Header upload of `mt5_reports/sample_mt5_report.html` (5,190,984 B) → **2.3–2.7 s**, selected
+  `web-tn-master-rebuild-v1-11-sample-mt5-report-5e4449b3`, Overview shows **1,101** trades,
+  **$870,322.98** net, **PF 4.29**; success status "…1,101 closed trades saved in this browser";
+  selector 20 options / `19 snapshot + 1 uploaded`; header label. IndexedDB (`piplens-browser-edition`
+  → `runs`) holds the full payload: keys analytics, deals, id, ingested_at, metadata, name, orders,
+  sha256, source_format, source_name, trades; 1,101 trades, net 870,322.98, PF 4.29, 47 months,
+  1 symbol.
+- Uploaded run Vetting computed in-browser in **0.7–0.9 s**: REJECT 5/1/1, all 7 gates; parameter
+  grid **3 distinct settings / 49 required → NEED DATA**, 2 distinct peer rows (snapshot peers
+  counted), 3/3 profitable (100.00%), uploaded chip + browser note + form present. Holdout % 25 →
+  **275 trades**, verdict/statuses unchanged; JSON download 75,980 B with run id `web-…`, strategy
+  `TN_Master_Rebuild_v1_11`, holdout_pct 25, holdout trades 275, grid 3/49, evidence `report-only`.
+  (TS PRNG sample values differ from Python as designed: e.g. uploaded worst noise +$489,432 and
+  MC worst path +$49,147 versus Python's +$493,379 / +$22,428; statuses and gate counts match.)
+- Static Excel for uploaded run: browser note (parsed + saved only in this browser, nothing
+  uploaded to a server), upload card, uploaded label, no drop-folder/watcher panel, no `/api/`
+  anchors. All five downloads built in the page: **workbook 957,100 B** (PK zip, openpyxl sheets
+  `Summary Metrics / Monthly Returns / Symbol Breakdown / Full Cleaned Trade List`, rows
+  **60 / 48 / 2 / 1,102** with data), trades CSV **204,055 B** (25-column header, 1,101 rows),
+  summary CSV 51 lines (Total net profit 870322.98), monthly CSV 48 lines, symbols CSV 2 lines;
+  filenames `<run id>.xlsx` / `_trades.csv` / `_summary.csv` / `_monthly_returns.csv` /
+  `_symbol_breakdown.csv`. Excel-tab re-upload of the same sample shows the Imported message,
+  selects the same run and overwrites the same ID (still 1 stored run, 20 selector options).
+- Snapshot run Excel (selector → winner): all five browser-built downloads also work — workbook
+  957,102 B, same four sheets/rows, trades CSV 204,055 B / 1,101 rows, summary/monthly/symbols
+  CSVs valid; no uploaded label. All upload buttons remain available.
+- Reload in the same context: uploaded run id stays selected, loads again from IndexedDB, still
+  `19 snapshot + 1 uploaded`; localStorage `piplens.run` is the uploaded id; success notice does
+  not reappear. Unsupported `.txt` upload → visible dismissible alert "Unsupported file type
+  \".txt\". Choose an MT5 Strategy Tester report…" with run list/selection unchanged. Uploaded-run
+  standalone `?run=web-…&widget=equity` renders the browser widget from IndexedDB (no static
+  `runs/web-*.json` or `vet/web-*.json` request).
+- Mobile 390×844 fresh context: Overview, Vetting (form + Run vetting + verdict) and Excel
+  (browser note + upload card) all render with `scrollWidth = body.scrollWidth = innerWidth = 390`
+  (no horizontal overflow); Import report is visible; mobile made 6 static GETs, 0 `/api/`.
+- Screenshots (gitignored): `screenshots/onthego/{vetting_uploaded,mobile_overview,mobile_vetting,
+  mobile_excel,widget_uploaded}.png`.
+
+### Local-mode regression
+
+- Normal build after the static run: `npm run build` (TEMP/TMP=`.tmp`) → exit 0, 2,209 modules,
+  12.61 s; `dist/index.html` root-base `/assets/index-D0PoZ_yV.js`; JS 1,166.85 kB (322.19 kB
+  gzip), CSS 46.47 kB. No exports lazy chunk is emitted for the local build (local links use the
+  API). Final `dist/` is the normal local build; root should rebuild before publishing.
+- `python tests/qa_vetting.py` against local API `127.0.0.1:8000` (version 0.3.0, 20 runs) and a
+  **temporary** Vite on 5173 started by Vision only for this run → **11 PASS checks**
+  (`qa_vetting_local.log`, `QA_VETTING_RESULT {"passed": 11, …}`); POST `/vet` payload holdout_pct=25, UI 275 holdout trades, JSON
+  76,187 B, Reset defaults, mobile 390 no overflow, production `:8000` serves the built Vetting
+  SPA, no page/console errors. The temporary Vite was stopped afterwards; port 5173 is down again.
+  The pre-existing API process on 8000 was not restarted or killed.
+- Not rerun: `tests/test_pages_static.py` (snapshot data untouched) and the full Python
+  `tests/test_vetting.py` (server/Python vetting untouched). `tests/qa_risk_final.py` was optional
+  and not run in this pass.
+- Final `git status` was not committed/pushed by Vision. Untracked/generated artifacts root should
+  avoid committing: `qa_onthego_full.log`, `qa_vetting_local.log`, `vetting_ts_qa.json`,
+  `vetting_ts_winner_report.json` (engine QA outputs from the earlier engine work), `.tmp/`,
+  `screenshots/`, `backups/`, `tests/engine/artifacts/*` (engine QA outputs; keep only if
+  intentionally tracked), `dist/` (ignored). Changed tracked docs/code: see the final handoff.
+
+### Known limits
+
+- Uploads live only in this browser profile's IndexedDB: not synced across devices/browsers; private
+  windows/clearing site data loses them; quota errors surface as readable alerts. No server upload.
+- Browser Vetting uses the TS PRNG (same gates/statuses, slightly different seeded sample values);
+  the Python-precomputed snapshot JSON is used for the initial view of built-in runs only.
+- Browser-built workbook has the same four sheets/rows/data but is unstyled by SheetJS; the local
+  Python exporter still produces the styled workbook. CSV bytes match.
+- Browser metadata for `modeling_quality` can differ from the stored snapshot value in the known
+  single-field HTML discrepancy above; no trade/metric values differ.
+- Hosted URL/deployment verification is pending root's push + Pages run; nothing here claims the
+  public URL already serves this build.

@@ -7,6 +7,7 @@ import {
   Bar, BarChart, CartesianGrid, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts'
 import { RunPayload, compactMoney, fmt, money, apiGet, STATIC_MODE } from '../lib'
+import { isUploadedId } from '../engine/uploadStore'
 import { Metric } from './ui'
 
 type GateStatus = 'pass' | 'fail' | 'insufficient'
@@ -334,7 +335,6 @@ export default function Vetting({ run }: { run: RunPayload }) {
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (STATIC_MODE) return
     setError('')
     setBusy(true)
     try {
@@ -344,15 +344,22 @@ export default function Vetting({ run }: { run: RunPayload }) {
         if (!Number.isFinite(value)) throw new Error(`${field.label} must be a number`)
         payload[field.key] = value
       }
-      const response = await fetch(`/api/runs/${encodeURIComponent(run.id)}/vet`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      })
-      const text = await response.text()
       let data: any
-      try { data = JSON.parse(text) } catch { throw new Error(`Vetting API returned invalid JSON (${response.status})`) }
-      if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : `Vetting API error ${response.status}`)
+      if (STATIC_MODE) {
+        // Let the busy state paint before the synchronous in-page engine runs.
+        await new Promise(resolve => setTimeout(resolve, 0))
+        const { evaluateInBrowser } = await import('../engine/browserVetting')
+        data = await evaluateInBrowser(run.id, payload)
+      } else {
+        const response = await fetch(`/api/runs/${encodeURIComponent(run.id)}/vet`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+        const text = await response.text()
+        try { data = JSON.parse(text) } catch { throw new Error(`Vetting API returned invalid JSON (${response.status})`) }
+        if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : `Vetting API error ${response.status}`)
+      }
       setReport(data as VettingReport)
       setForm(formFromConfig((data as VettingReport).config))
     } catch (err: any) {
@@ -388,6 +395,7 @@ export default function Vetting({ run }: { run: RunPayload }) {
     </div>
     <div className="flex flex-wrap items-center gap-2">
       <span className="tag-chip">Evidence: report-only</span>
+      {STATIC_MODE&&isUploadedId(run.id)&&<span className="tag-chip" data-testid="vet-uploaded-label">Uploaded on this device</span>}
       <button type="button" className="vet-btn-secondary" onClick={downloadJson} disabled={!report}>
         <Download size={13} aria-hidden="true" /> Download JSON
       </button>
@@ -400,9 +408,9 @@ export default function Vetting({ run }: { run: RunPayload }) {
       {error && <div className="vet-alert" role="alert">{error}</div>}
       <div className="card p-6 text-center">
         {loading
-          ? <div className="inline-flex items-center gap-2 text-sm font-semibold text-slate-600"><RefreshCw size={15} className="spin" aria-hidden="true" />{STATIC_MODE?'Loading precomputed vetting report…':'Running report-only vetting gates…'}</div>
+          ? <div className="inline-flex items-center gap-2 text-sm font-semibold text-slate-600"><RefreshCw size={15} className="spin" aria-hidden="true" />{STATIC_MODE?'Loading vetting report…':'Running report-only vetting gates…'}</div>
           : <div className="text-sm font-semibold text-slate-600">No vetting report available.</div>}
-        <div className="text-[11px] text-slate-400 mt-2">{STATIC_MODE?'The snapshot contains a precomputed default-policy report; all evidence comes from the stored closed-trade report.':'The local API evaluates seven gates from the stored closed-trade report; no bars or ticks are fetched.'}</div>
+        <div className="text-[11px] text-slate-400 mt-2">{STATIC_MODE?'All evidence comes from the stored closed-trade report; no bars or ticks are fetched. Uploaded runs are evaluated in your browser.':'The local API evaluates seven gates from the stored closed-trade report; no bars or ticks are fetched.'}</div>
         {!loading && <button type="button" className="vet-btn-secondary mt-3" onClick={() => setReloadKey(k => k + 1)}><RefreshCw size={13} aria-hidden="true" /> Try again</button>}
       </div>
     </div>
@@ -456,6 +464,16 @@ export default function Vetting({ run }: { run: RunPayload }) {
     {error && <div className="vet-alert" role="alert">{error}</div>}
     <VerdictBanner report={report} />
 
+    {STATIC_MODE&&<section className="card p-4 md:p-5" aria-labelledby="vet-browser-title" data-testid="vet-browser-note">
+      <div className="flex items-start gap-2.5">
+        <div className="rounded-lg bg-[#edf7fa] text-[#147497] p-1.5"><SlidersHorizontal size={15} aria-hidden="true" /></div>
+        <div>
+          <h3 id="vet-browser-title" className="font-bold text-[14px] text-slate-800">Vetting runs in your browser</h3>
+          <div className="text-[11px] text-slate-600 mt-1 leading-relaxed">Simulations use the browser&apos;s deterministic seed and may differ slightly from the Python local edition; gates and report-only limits are the same. Uploaded runs stay on this device.</div>
+        </div>
+      </div>
+    </section>}
+
     <section className="vet-integrity" aria-labelledby="vet-integrity-title">
       <Info size={18} aria-hidden="true" />
       <div className="min-w-0">
@@ -474,21 +492,12 @@ export default function Vetting({ run }: { run: RunPayload }) {
       {headline.map(item => <Metric key={item.label} label={item.label} value={item.value} sub={item.sub} />)}
     </div>
 
-    {STATIC_MODE ? <section className="card p-4 md:p-5" aria-labelledby="vet-static-title" data-testid="vet-static-notice">
-      <div className="flex items-start gap-2.5">
-        <div className="rounded-lg bg-[#edf7fa] text-[#147497] p-1.5"><SlidersHorizontal size={15} aria-hidden="true" /></div>
-        <div>
-          <h3 id="vet-static-title" className="font-bold text-[14px] text-slate-800">Default vetting policy — read-only snapshot</h3>
-          <div className="text-[11px] text-slate-600 mt-1 leading-relaxed">This online snapshot uses the default vetting policy. Changing thresholds or re-running custom simulations needs the local edition.</div>
-          <div className="text-[10px] text-slate-400 mt-1">Default report generated {report.generated_at.replace('T', ' ').replace('+00:00', ' UTC')} · engine v{report.version}</div>
-        </div>
-      </div>
-    </section> : <section className="card p-4 md:p-5" aria-labelledby="vet-params-title">
+    <section className="card p-4 md:p-5" aria-labelledby="vet-params-title" data-testid="vet-params">
       <div className="flex items-start gap-2.5 mb-3">
         <div className="rounded-lg bg-[#edf7fa] text-[#147497] p-1.5"><SlidersHorizontal size={15} aria-hidden="true" /></div>
         <div>
           <h3 id="vet-params-title" className="font-bold text-[14px] text-slate-800">Stress parameters</h3>
-          <div className="text-[10.5px] text-slate-500 mt-0.5">Edit thresholds and simulation sizes, then run the same stdlib engine through the local API. Report data in SQLite is never modified.</div>
+          <div className="text-[10.5px] text-slate-500 mt-0.5">{STATIC_MODE?'Edit thresholds and simulation sizes, then run the same vetting engine in your browser. Uploaded runs stay on this device; report data is never modified.':'Edit thresholds and simulation sizes, then run the same stdlib engine through the local API. Report data in SQLite is never modified.'}</div>
         </div>
       </div>
       <form onSubmit={onSubmit} aria-label="Vetting parameters form">
@@ -516,7 +525,7 @@ export default function Vetting({ run }: { run: RunPayload }) {
           </span>
         </div>
       </form>
-    </section>}
+    </section>
 
     <section aria-labelledby="vet-distribution-title">
       <div className="flex flex-wrap items-end justify-between gap-2 mb-2">
