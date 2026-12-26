@@ -4,6 +4,8 @@ Real-execution proof worker for the rebuilt HYDRA EA. A run is only counted as
 valid when `terminal64.exe` actually ran it and produced an MT5 Strategy Tester
 report. No outcome is simulated or filled in by this package; failed and
 timed-out runs are recorded as `failed` and excluded from profitability stats.
+The separate bar-level null benchmark (`bar_tests.py`) does simulate random
+entries on historical bars; it is labelled as such and is not an execution proof.
 
 This package is additive. It does not touch the existing PipLens UI, server,
 static snapshot, or database. Local proof artefacts go to `proof/results/`,
@@ -17,7 +19,8 @@ which is gitignored.
 | `proof/generator.py` | curated HYDRA HF knobs + deterministic base/48-neighbour generator and manifest |
 | `proof/run_proof.py` | MT5 runner, per-run atomic state, report metric extraction, resume, holdout protocol, summary/gate |
 | `proof/util.py` | sha256, strict JSON, atomic writes |
-| `tests/proof/test_*.py` | unit tests for parser/writer, generation, hashes, resume, failures, gate, holdout |
+| `proof/bar_tests.py` | bar-level random-entry null benchmark on M1 bars + run report (not an execution proof) |
+| `tests/proof/test_*.py` | unit tests for parser/writer, generation, hashes, resume, failures, gate, holdout, bar benchmark |
 
 Run all commands below from the `fxblue-app` directory.
 
@@ -275,3 +278,106 @@ the tester history cache. The generator guarantees distinct configurations,
 not distinct outcomes: lot-step rounding and the non-binding spread lever can
 make some neighbours behaviourally neutral. Do not treat this smoke as
 investment evidence.
+
+## Bar-level random-entry benchmark (`proof/bar_tests.py`)
+
+A complementary statistical check, **not** an MT5 execution proof. It asks whether
+the report's entries earned more than **randomly timed entries** with the same
+direction mix and the same holding-time distribution on the same XAUUSD M1 bars.
+
+```powershell
+python -m proof.bar_tests `
+  --run-json public/static/runs/hydrabreakoutscalperrebuild-final-hf-full-postsplit-momsellafter.json `
+  --bars ../../../hydra-breakout-scalper/_data/xauusd_m1.npy `
+  --paths 1000 --seed 20261226 --spread 0.5 `
+  --out proof/results/hydra-bar-benchmark/bar_evidence.json
+```
+
+Window defaults to `metadata.from_date` .. `metadata.to_date` (end exclusive, on the
+UTC-labelled broker/server clock; report naive timestamps are treated as UTC and the
+M1 `time` column is epoch seconds). Override with
+`--from-date YYYY-MM-DD --to-date YYYY-MM-DD`. `--spread` is the sensitivity knob:
+round-trip cost in USD per troy ounce charged to random trades (default 0.50).
+Contract size is fixed at 100 (XAUUSD: 1 lot = 100 oz). `--paths` is the Monte Carlo
+budget and `--seed` seeds `numpy.random.default_rng` (PCG64).
+
+### Method and formulas
+
+- **N** = actual closed trades in the window with valid normalized data and a
+  containing M1 entry bar. Evidence reports `before_range`, `after_range`,
+  `unknown_time`, `in_window`, `used`, `excluded_reasons` (bad number, non-positive
+  volume/price/duration, `inconsistent_net_profit` when `net_profit` differs from
+  `side*(close-open)*volume*100 + commission + swap` by more than USD 0.02, or
+  `missing_entry_bar`). Unusable trades are excluded and counted, never silently kept.
+- **Actual per-trade return** = `net_profit / (volume * 100 * open_price)`.
+  `net_profit` is already signed by side and already includes the broker's spread,
+  commission and swap, so no cost is added and no sign is applied again.
+  **Actual total** = sum of those returns (equal weight per trade, no compounding).
+- **Each random path**: sample N entry bars uniformly with replacement from every
+  in-window bar that has a later loaded bar (all 1,087,135 window bars here; actual
+  entry times are not the pool). Independently permute the actual long/short multiset
+  (buy/long = +1, sell/short = -1) and the actual `duration_minutes` multiset. Enter
+  at the sampled bar's **open**. Exit at the **close of the first loaded M1 bar whose
+  open time is >= entry bar open + duration*60, and at least the next bar**; across
+  gaps the first available bar is used. If that bar lies beyond the loaded data the
+  whole path is invalid and skipped (not truncated).
+- **Random per-trade return** = `side * (exit_close / entry_open - 1) - spread_usd /
+  entry_open - commission_swap_rate`. `commission_swap_rate` = mean over used actual
+  trades of `-(commission + swap) / (volume * 100 * open_price)` (0.000000405 here;
+  notional-weighted 0.000000081 is also recorded). The 0.50 USD spread is an assumed
+  round-trip cost, not a measurement.
+- **Test**: `actual_total > p95` of valid random path totals passes; equality fails.
+  `percentile_rank = 100*(count(random < actual) + 0.5*count(random == actual))/valid_paths`.
+  Evidence JSON records schema `piplens.proof.bar_benchmark/1`, source paths and
+  SHA-256, parameters (seed, paths, spread, contract), window, bar/trade counts and
+  date ranges, cost assumptions, actual statistic, random distribution
+  (`p05, p50, p95, p99` plus mean/std/min/max), all valid path totals, percentile,
+  verdict, methodology and limitations.
+
+### Real run: HYDRA full report window (local, gitignored artefacts)
+
+Report `hydrabreakoutscalperrebuild-final-hf-full-postsplit-momsellafter.json`
+(run-JSON SHA-256 `22cd148a6528e68c5f5973ec52a5dc1b2b13a4c4927e843f5e854647e6920a96`),
+M1 bars `xauusd_m1.npy` (SHA-256
+`f3a32a20738f2d85c12b0afc41e1f8a41980f5bff13dcf9fdf16d32489e19bc0`), seed 20261226,
+1000 paths, spread USD 0.50, window 2023-11-01..2026-12-01:
+
+| quantity | value |
+|---|---|
+| trades used / excluded | 4541 / 0 (2677 long, 1864 short; all entry bars matched) |
+| bars loaded / in window / eligible entry bars | 1,453,848 / 1,087,135 / 1,087,135 |
+| actual total return (sum) / average | 0.982406 / 0.00021634 |
+| random p50 / p95 | -0.739514 / -0.592691 |
+| actual percentile rank | 100.0 |
+| verdict | **PASS** (actual > p95), 1000/1000 valid paths |
+| runtime | 14.595 s CLI (wall 15.17 s), Python 3.13.12, numpy 2.4.2 |
+
+Spread sensitivity (same seed/paths, 1000/1000 valid each): spread 0 -> p95
+0.151540; 1.0 -> -1.335426; 2.0 -> -2.823161; all PASS at percentile 100.0. Seed
+20261227 (spread 0.5) -> p95 -0.582390, percentile 100.0, PASS. Repeating the
+default seed reproduced the path totals, actual statistic and comparison exactly.
+
+Local evidence (gitignored): `proof/results/hydra-bar-benchmark/bar_evidence.json`;
+log `run.log`; `sensitivity.log`; extra evidence
+`bar_evidence_spread0.json`, `bar_evidence_spread1.json`, `bar_evidence_spread2.json`,
+`bar_evidence_seed2.json`, `bar_evidence_repeat.json`.
+Tests: `tests/proof/test_bar_tests.py` (21 tests, all passing).
+
+### What this does and does not prove
+
+It shows that, on this M1 series and window, the reported entries' summed normalized
+returns beat 1000 uniformly timed random-entry paths that keep the same long/short
+counts and holding-time distribution, after the configured round-trip spread. That
+is a bar-level entry-null check only: it is not an EA replay, tick simulation,
+execution audit, forward test or proof of a causal edge. It does not model sub-minute
+fills, slippage, intra-bar path, overlap/concurrency, volume, ticket order,
+compounding or drawdown, and it permutes direction and duration independently.
+
+**Data caveat:** the M1 bars and the report may be different feeds/brokers. All 4541
+trade open times fall inside an M1 bar, but the report open price differs from that
+bar's open by a median USD 1.37 (max 76.73). Treat this as a coarse bar-level null
+on an independent M1 series, not a like-for-like replay of the report's broker feed.
+A long-biased engine in drifting gold can also look strong versus uniformly timed
+entries; no drift adjustment is applied. Monte Carlo p95 has sampling error; one run,
+one seed and one window get no multiple-testing correction. See `limitations` in the
+evidence JSON.
