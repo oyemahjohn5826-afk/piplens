@@ -381,3 +381,21 @@ A long-biased engine in drifting gold can also look strong versus uniformly time
 entries; no drift adjustment is applied. Monte Carlo p95 has sampling error; one run,
 one seed and one window get no multiple-testing correction. See `limitations` in the
 evidence JSON.
+
+
+## HYDRA HF replay engine + parity harness (2026-12-26, first slice)
+
+`proof/hydra_engine.py` is a pure-Python replay of the HF (InpTradingMode=0) GR
+engine path of the HYDRA rebuild build the smoke oracle ran (source commit
+`13f9f68`, expert sha256 `16440e9f...` — NOT the newer `src` HEAD).
+`proof/hydra_parity.py` compares it with the real MT5 report using the same
+`ingest_mt5` parser as the worker: **95/95 trades strict-matched, net +$69.37,
+PF 1.32, final $569.37 — EXACT_PARITY** on 2025-05-01..2025-05-08. The EA recorder
+trace (731 events) is reproduced exactly as well. Details, commands, the list of
+empirically derived tester rules and what is NOT implemented (SONIC, LF, DYNAMIC,
+other windows): [`HYDRA_ENGINE.md`](HYDRA_ENGINE.md).
+
+Run: `python -m proof.hydra_parity` (gitignored evidence in
+`proof/results/hydra-parity/parity.json`); tests in
+`tests/proof/test_hydra_engine.py` and `tests/proof/test_hydra_parity.py`.
+This section only documents the harness; it does not change the worker/UI.
