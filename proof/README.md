@@ -20,6 +20,7 @@ which is gitignored.
 | `proof/run_proof.py` | MT5 runner, per-run atomic state, report metric extraction, resume, holdout protocol, summary/gate |
 | `proof/util.py` | sha256, strict JSON, atomic writes |
 | `proof/bar_tests.py` | bar-level random-entry null benchmark on M1 bars + run report (not an execution proof) |
+| `proof/forward_validation.py` | deterministic pre-registration ledger: freeze a pending forward plan, evaluate only a separately supplied forward statement, never pass early |
 | `tests/proof/test_*.py` | unit tests for parser/writer, generation, hashes, resume, failures, gate, holdout, bar benchmark |
 
 Run all commands below from the `fxblue-app` directory.
@@ -555,3 +556,175 @@ might also have gone unfilled at zero latency); EA state diverges after the firs
 One preset, one week, one engine slice (commit 13f9f68); in-sample replay, not OOS or live
 evidence, no generalisation claim. Open positions (none here) would be excluded from
 closed-trade P&L.
+
+## Forward-validation ledger (`proof/forward_validation.py`, 2026-12-26)
+
+This is a deterministic pre-registration ledger, not a profit forecast. `register` records what
+is being tested before the forward period; `evaluate` scores a separately supplied forward
+statement against that frozen plan. It never simulates, fetches, backfills or invents forward
+trades, and never passes early.
+
+### Register a candidate before the period
+
+```powershell
+python -X utf8 -m proof.forward_validation register `
+  --run-json public/static/runs/hydrabreakoutscalperrebuild-final-hf-full-postsplit-momsellafter.json `
+  --out-dir proof/results/forward-validation/hydra `
+  --forward-start 2026-12-26
+
+# MT5 HTML source instead of a RunPayload JSON:
+# python -X utf8 -m proof.forward_validation register --report path\to\statement.htm `
+#   --out-dir proof/results/forward-validation/<candidate> --forward-start 2026-12-26 `
+#   [--proof-manifest path\to\manifest.json]
+```
+
+`register` accepts `--run-json` (PipLens RunPayload JSON) or `--report` (MT5 Strategy Tester
+HTML, parsed with `ingest_mt5.parse_html_report` + `reconstruct_trades`; the HTML path needs the
+existing pandas/bs4/lxml dependencies, while the JSON path is standard-library only). It writes
+`<out-dir>/forward_plan.json` with `status: "pending"`, prints a summary, and refuses to
+overwrite an existing plan. Options: `--forward-start YYYY-MM-DD` (default today UTC),
+`--min-days` (default 30), `--min-trades` (default 30), `--min-profit-factor` (default 1.20),
+`--label`, and optional `--proof-manifest`.
+
+Frozen content: candidate run id/strategy/symbol/timeframe, source format, the submitted file's
+`source_sha256` (plus the payload's declared original-report hash when present), the pre-window
+baseline (closed trades whose `close_time` date is strictly before `forward_start`: trade count,
+rounded sum of `net_profit`, profit factor), thresholds, window, `registered_at` UTC, label,
+provenance and `provenance_limits`. `register` parses all trades to classify dates, but only
+pre-start closes can enter the baseline; post-start trades are never summarised or stored in
+the plan. No forward result exists in a plan.
+
+`plan_id` is SHA-256 over the canonical JSON of every plan field except `plan_id` itself: UTF-8,
+sorted keys, separators `,` and `:` with no spaces, `ensure_ascii=False`, `allow_nan=False`.
+The same content re-formatted or reordered keeps the same id. Changing a threshold,
+`forward_start`, `registered_at`, status or any other field without a coordinated new
+registration makes the evaluator reject the file ("plan_id does not match canonical plan
+content"); changing thresholds requires a new plan (new out dir, new plan_id). Plan and payload
+JSON are strict: `NaN`, `Infinity`, `-Infinity`, numbers that overflow to infinity and duplicate
+object keys are rejected. `registered_at` is a self-asserted UTC timestamp covered by the hash;
+there is no external timestamp or notary, so the tool cannot prove registration preceded the
+period for a party willing to rewrite the plan and recompute its id.
+
+`--proof-manifest` is optional provenance for the EA/config. It accepts `ea_sha256` or
+`expert_sha256` (or `provenance.ea_sha256` / `provenance.expert_sha256`) and `config_sha256`
+(or `provenance.config_sha256` / `base_set.sha256`). Values must be 64-hex SHA-256; the
+manifest's own SHA-256 and the field each hash came from are recorded. If there is no manifest
+or no matching field, the value is null; nothing is fabricated. **The evaluator cannot verify
+that the registered EA or config actually ran unless source provenance is provided**, and even
+then the hashes are only as trustworthy as the supplied manifest; they are not broker or
+third-party authentication.
+
+### Evaluate a real forward statement
+
+```powershell
+python -X utf8 -m proof.forward_validation evaluate `
+  --plan proof/results/forward-validation/hydra/forward_plan.json `
+  --forward-file path\to\real-forward-statement.htm `
+  --as-of 2027-01-25 `
+  --out proof/results/forward-validation/hydra/result.json
+
+# A RunPayload JSON from a real forward statement works the same way:
+# python -X utf8 -m proof.forward_validation evaluate --plan forward_plan.json `
+#   --forward-file path\to\forward-run.json --as-of 2027-01-25
+```
+
+`--forward-file` is a RunPayload JSON or an MT5 HTML report. `--as-of` is the evaluation end
+and defaults to today UTC. `--out` is optional: without it the result JSON is printed to
+stdout; with it the result is written atomically and a summary is printed. Exit code 0 means
+the evaluation completed (read `status`); exit code 2 means an integrity error or bad input
+(nothing is written). Before scoring, the plan hash is verified; when both the plan and the
+forward file supply strategy, symbol or timeframe, they must match or the evaluation is an
+error.
+
+Trade accounting is explicit: a trade is included only when its `close_time` date is within
+`[forward_start, as_of]` (inclusive). Trades closing before `forward_start`, or with an
+`open_time` before `forward_start`, are excluded and counted as pre-window leakage; trades
+closing after `as_of` are excluded and counted as post-window. `input_trades`, `included_trades`,
+`pre_window_leakage` (split by close-time and open-time), `post_window_excluded` are recorded.
+Aware timestamps are converted to UTC; naive timestamps keep their stated wall-clock date.
+Calendar days are used, not trading days.
+
+Status rules:
+
+- **pending** - fewer than `min_days` elapsed calendar days (`as_of - forward_start`), or fewer
+  than `min_trades` closed forward trades, or the forward data does not cover through the
+  evaluation end. `stats` is null; the numbers are stored only in `provisional_stats`, and
+  `pending_reasons` says why. Provisional positive metrics are not a pass.
+- **passed** - all gates are met and `net_profit > 0` and `profit_factor >=
+  min_profit_factor`.
+- **failed** - days, trades and coverage gates are met, but net is not > 0 or PF is below the
+  threshold (or undefined). `failure_reasons` says why.
+
+Coverage is `max(declared metadata.to_date, last trade close date) >= as_of`; a statement that
+ends before `as_of` stays pending even if its provisional metrics look good. A missing
+`to_date` can be covered by a last trade closing on or after `as_of`. Coverage is only what
+the submitted file declares or shows; it is not independent broker verification. Do not feed
+the baseline RunPayload in as a forward file: this HYDRA run ends 2026-12-01, so it cannot
+cover a 2026-12-26 forward window and stays pending.
+
+Statistics: profit factor = gross positive `net_profit` / absolute gross negative
+`net_profit` (recorded rounded to 4 dp; null when gross loss is zero, and null is treated as
+not meeting the threshold, never as an infinite pass). Win rate = winners / trades, with
+zero-P&L trades still in the denominator. Max drawdown is the largest peak-to-trough decline
+in cumulative closed-trade `net_profit` starting from 0; `max_drawdown_pct` is relative to a
+positive running peak only. It is not floating/intrabar equity drawdown from the deposit.
+
+The result records `plan_id`, `evaluated_at`, `as_of`, `forward_start`, `elapsed_days`,
+frozen thresholds, `criteria` (min_days, min_trades, data_coverage, net_profit_positive,
+profit_factor_at_least), `stats`/`provisional_stats`, both reasons lists, accounting,
+candidate metadata, `provenance` (forward `source_sha256`, format, declared payload hash,
+manifest/EA/config hashes from the plan) and `provenance_limits`. Wording is deliberate:
+**forward validation on a real forward statement is evidence of surviving a pre-registered
+period, not a guarantee of future profit or live-trading approval.**
+
+**Real registration (2026-12-26, local/gitignored).** Command used with default criteria:
+
+```powershell
+python -X utf8 -m proof.forward_validation register `
+  --run-json public/static/runs/hydrabreakoutscalperrebuild-final-hf-full-postsplit-momsellafter.json `
+  --out-dir proof/results/forward-validation/hydra --forward-start 2026-12-26
+```
+
+`proof/results/forward-validation/hydra/forward_plan.json`:
+
+| field | value |
+|---|---|
+| status | `pending` |
+| plan_id | `1fe6942487810d475ad8f0ffac1c0271952f48ff042efd4b592d1ce10800e7a9` |
+| forward_start | `2026-12-26` |
+| registered_at | `2026-12-26T08:50:12+00:00` |
+| thresholds | min_days 30, min_trades 30, min_profit_factor 1.20 |
+| candidate | HydraBreakoutScalperRebuild, XAUUSD, M30, run_id `hydrabreakoutscalperrebuild-final-hf-full-postsplit-momsellafter` |
+| baseline (close_time < forward_start) | 4541 trades, net 2518885.04, PF 4.0075 |
+| source_sha256 (submitted run JSON file) | `22cd148a6528e68c5f5973ec52a5dc1b2b13a4c4927e843f5e854647e6920a96` |
+| declared_source_sha256 (original report hash inside the payload) | `36ccf3cbdd356b17afd2fe2830cd401b9d9d87fc9f92ecf23515b629f6027135` |
+| EA / config provenance | null / null (no `--proof-manifest` supplied) |
+
+No forward result has been produced for this plan and no `result.json` exists for it; status is
+pending by registration only. Do not describe it as forward-validated, passed, or live-trading
+approved. Log: `proof/results/forward-validation/logs/real_register_hydra.log`.
+
+**Tests.** `tests/proof/test_forward_validation.py` (27 tests): pending plan + canonical
+`plan_id`, stable id for same inputs/`now`, formatting-independent hashing, overwrite refusal,
+threshold/window/time/status/id tampering rejected, strict finite JSON (NaN/Infinity,
+overflow, duplicate keys), pending before min_days despite profitable trades, pending with
+too few trades, pass/fail criteria, exact PF boundary, zero-gross-loss PF null -> failed,
+pre-open/pre-close/post-window exclusion counts, coverage through evaluation end, UTC date
+defaults, aware timestamp conversion and inclusive boundaries, manifest EA/config provenance
+and limits, candidate metadata mismatch, HTML register+evaluate through `ingest_mt5`, CLI
+round-trip and tamper exit code, no input mutation. Logs (local/gitignored):
+`proof/results/forward-validation/logs/tdd_red.log`, `tdd_green.log`,
+`full_proof_suite.log`. Full proof suite (after this change): **131 tests OK in 74.175 s**
+(27 new); command `python -X utf8 -m unittest discover -s tests/proof -p "test_*.py" -v`.
+
+**Limits.** Evidence only about the submitted statement and its declared period, not a
+guarantee and not live-trading approval. The evaluator cannot verify that the EA/config
+actually ran unless source provenance is provided; hashes are supplied, not authenticated,
+and plan registration time is self-asserted (a rewritten plan with a recomputed id is simply
+a new plan). Coverage trusts the file's `to_date`/last trade date, not a broker feed. Pending
+metrics are provisional and must not be reported as validation. Closed trades only: open
+positions and floating P&L are excluded; naive timestamps are taken at their stated date;
+calendar days, not trading days. PF is null and fails when there is no losing trade. Drawdown
+is a simple cumulative closed-trade P&L curve, not intrabar/equity drawdown. Registration
+retains only baseline aggregates, so later evaluation cannot recover trades the forward file
+omits; it does not audit the broker statement's authenticity or completeness.
