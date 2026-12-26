@@ -29,3 +29,6 @@ __pycache__/
 .DS_Store
 /.vscode/
 /.idea/
+
+# Piplens proof worker local artefacts (configsets, reports, logs, terminal copies)
+/proof/results/
